@@ -24,6 +24,8 @@ public record ErrorResponse(
     public static final String CODE_OVERSIZE = "AUDIO_GATEWAY_OVERSIZE";
     public static final String CODE_QUEUE_FULL = "AUDIO_GATEWAY_QUEUE_FULL";
     public static final String CODE_STT_UNAVAILABLE = "AUDIO_GATEWAY_STT_UNAVAILABLE";
+    public static final String CODE_STT_PROVIDER_UNAVAILABLE =
+            "AUDIO_GATEWAY_STT_PROVIDER_UNAVAILABLE";
     public static final String CODE_MEETING_FORBIDDEN = "AUDIO_GATEWAY_MEETING_FORBIDDEN";
     public static final String CODE_MEETING_VALIDATION_UNAVAILABLE =
             "AUDIO_GATEWAY_MEETING_VALIDATION_UNAVAILABLE";
@@ -38,6 +40,8 @@ public record ErrorResponse(
     // PR-gw-01B-core (Codex `019e8d78` iter-2 AGREE) — chunk admission state + ordering.
     public static final String CODE_INVALID_TRANSITION = "AUDIO_GATEWAY_INVALID_TRANSITION";
     public static final String CODE_CHUNK_OUT_OF_ORDER = "AUDIO_GATEWAY_CHUNK_OUT_OF_ORDER";
+    // #428: Bounds.maxSessionMinutes enforcement.
+    public static final String CODE_SESSION_EXPIRED = "AUDIO_GATEWAY_SESSION_EXPIRED";
 
     public static ErrorResponse of(final String code, final String message, final String correlationId,
                                    final boolean retryable) {

@@ -7,11 +7,17 @@ import com.example.audiogateway.service.AudioChunkDispatcher.DispatchOutcome;
 import com.example.audiogateway.service.AudioSessionRegistry.ChunkOutcome;
 import com.example.audiogateway.service.AudioSessionRegistry.ChunkRecordCommand;
 import com.example.audiogateway.service.AudioSessionRegistry.CreateOutcome;
+import com.example.audiogateway.service.AudioSessionRegistry.ExpiryOutcome;
 import com.example.audiogateway.service.AudioSessionRegistry.FinishOutcome;
+import com.example.audiogateway.service.AudioSessionRegistry.LiveFrameCommand;
+import com.example.audiogateway.service.AudioSessionRegistry.LiveFrameCommit;
+import com.example.audiogateway.service.AudioSessionRegistry.LiveFrameOutcome;
 import com.example.audiogateway.service.AudioSessionRegistry.SessionCreateCommand;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -29,15 +35,18 @@ import org.springframework.stereotype.Service;
  * restart loses all sessions. Durability sonraki slice'da Redis Streams (PR-gw-01C).
  *
  * <p><b>Concurrency contract:</b> {@code create}, {@code admitChunk} (with dispatcher),
- * {@code finish} are fully {@code synchronized} on the same monitor — atomic state
- * transitions guaranteed. Dispatcher.dispatch() called inside synchronized region —
- * B3 NoOp/PoC OK; Redis (C) async pattern refactor borç notu.
+ * {@code admitLiveFrame}, and {@code finish} are fully {@code synchronized} on the same
+ * monitor. Durable REST chunk state stays in {@link SessionRecord}; reconnect-stable
+ * live relay sequence state is held separately in {@link #lastRelayedLiveSequences}.
+ * Dispatcher.dispatch() is called inside the synchronized region — B3 NoOp/PoC OK;
+ * Redis (C) async pattern refactor borç notu.
  */
 @Service
 public class InMemoryAudioSessionRegistry implements AudioSessionRegistry {
 
     private final AudioGatewayProperties props;
     private final ConcurrentMap<String, SessionRecord> sessions = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastRelayedLiveSequences = new HashMap<>();
     private final Map<String, IdempotencyEntry> startReplay;
 
     public InMemoryAudioSessionRegistry(final AudioGatewayProperties props) {
@@ -69,20 +78,23 @@ public class InMemoryAudioSessionRegistry implements AudioSessionRegistry {
             startReplay.remove(idempKey);
         }
 
-        if (sessions.size() >= props.getBounds().getMaxActiveSessions()) {
+        if (activeCountLocked() >= props.getBounds().getMaxActiveSessions()) {
             return new CreateOutcome.RegistryFull(props.getBounds().getMaxActiveSessions());
         }
 
         final String sessionId = "SES-" + UUID.randomUUID();
         final SessionRecord rec = new SessionRecord(
                 sessionId, cmd.tenantId(), cmd.userId(), cmd.meetingId(), cmd.deviceId(),
-                cmd.language(), cmd.audioFormat(), cmd.sampleRateHz(), cmd.channels(),
+                cmd.language(), cmd.sttProvider(), cmd.transcriptionMode(), cmd.contextTerms(),
+                cmd.audioFormat(),
+                cmd.sampleRateHz(), cmd.channels(),
                 cmd.idempotencyKey(), cmd.sessionStartMs(),
                 SessionState.STARTED,
                 -1L, 0L, 0L, null, null,
                 null, 0L, cmd.sessionStartMs());
 
         sessions.put(sessionId, rec);
+        lastRelayedLiveSequences.put(sessionId, -1L);
         startReplay.put(idempKey, new IdempotencyEntry(sessionId, signature));
 
         return new CreateOutcome.Created(rec);
@@ -108,6 +120,15 @@ public class InMemoryAudioSessionRegistry implements AudioSessionRegistry {
         if (!Objects.equals(existing.tenantId(), cmd.tenantId())
                 || !Objects.equals(existing.userId(), cmd.userId())) {
             return new ChunkOutcome.OwnerMismatch();
+        }
+
+        final ExpiryOutcome expiry = expireIfDueLocked(
+                cmd.sessionId(), cmd.nowMs(), maxSessionAgeMs(), cmd.correlationId(), dispatcher);
+        if (expiry instanceof ExpiryOutcome.Expired) {
+            return new ChunkOutcome.SessionExpired(false);
+        }
+        if (expiry instanceof ExpiryOutcome.CleanupFailed) {
+            return new ChunkOutcome.SessionExpired(true);
         }
         if (existing.state() != SessionState.STARTED && existing.state() != SessionState.STREAMING) {
             return new ChunkOutcome.InvalidState(existing.state());
@@ -139,6 +160,7 @@ public class InMemoryAudioSessionRegistry implements AudioSessionRegistry {
         final ChunkDispatchCommand dispatchCmd = new ChunkDispatchCommand(
                 cmd.sessionId(), existing.tenantId(), existing.userId(),
                 existing.meetingId(), existing.deviceId(), existing.language(),
+                existing.sttProvider(), existing.transcriptionMode(),
                 existing.audioFormat(), existing.sampleRateHz(), existing.channels(),
                 cmd.chunkSeq(), cmd.chunkStartedAtMs(), cmd.correlationId(),
                 cmd.payload());
@@ -161,8 +183,54 @@ public class InMemoryAudioSessionRegistry implements AudioSessionRegistry {
     }
 
     @Override
-    public synchronized FinishOutcome finish(final String sessionId, final String finishIdempotencyKey,
-                                final Long tenantId, final Long userId) {
+    public synchronized LiveFrameOutcome admitLiveFrame(
+            final LiveFrameCommand cmd,
+            final LiveFrameCommit commit) {
+        final SessionRecord existing = sessions.get(cmd.sessionId());
+        if (existing == null) {
+            return new LiveFrameOutcome.NotFound();
+        }
+        if (!Objects.equals(existing.tenantId(), cmd.tenantId())
+                || !Objects.equals(existing.userId(), cmd.userId())) {
+            return new LiveFrameOutcome.OwnerMismatch();
+        }
+        if (existing.state() != SessionState.STARTED
+                && existing.state() != SessionState.STREAMING) {
+            return new LiveFrameOutcome.InvalidState(existing.state());
+        }
+        final long lastRelayedLiveSeq =
+                lastRelayedLiveSequences.getOrDefault(cmd.sessionId(), -1L);
+        if (cmd.chunkSeq() <= lastRelayedLiveSeq) {
+            return new LiveFrameOutcome.Duplicate(lastRelayedLiveSeq);
+        }
+
+        final long durableRestBaseline = existing.lastAcceptedChunkSeq();
+        if (cmd.chunkSeq() > durableRestBaseline) {
+            final long expectedNextLiveSeq =
+                    Math.max(lastRelayedLiveSeq, durableRestBaseline) + 1L;
+            if (cmd.chunkSeq() != expectedNextLiveSeq) {
+                return new LiveFrameOutcome.Gap(expectedNextLiveSeq, cmd.chunkSeq());
+            }
+        }
+
+        commit.beforeCommit(existing);
+        if (existing.state() == SessionState.STARTED) {
+            sessions.put(cmd.sessionId(), existing.withState(
+                    SessionState.STREAMING, cmd.acceptedAtMs()));
+        }
+        lastRelayedLiveSequences.put(cmd.sessionId(), cmd.chunkSeq());
+        return new LiveFrameOutcome.Accepted(cmd.chunkSeq());
+    }
+
+    @Override
+    public synchronized FinishOutcome finish(
+            final String sessionId,
+            final String finishIdempotencyKey,
+            final Long tenantId,
+            final Long userId,
+            final long nowMs,
+            final String correlationId,
+            final AudioChunkDispatcher dispatcher) {
         final SessionRecord existing = sessions.get(sessionId);
         if (existing == null) {
             return new FinishOutcome.NotFound();
@@ -172,29 +240,68 @@ public class InMemoryAudioSessionRegistry implements AudioSessionRegistry {
             return new FinishOutcome.OwnerMismatch();
         }
         if (existing.state() == SessionState.FINISHED) {
+            lastRelayedLiveSequences.remove(sessionId);
             if (Objects.equals(existing.finishIdempotencyKey(), finishIdempotencyKey)) {
                 return new FinishOutcome.AlreadyFinished(existing);
             }
             return new FinishOutcome.IdempotencyConflict(existing.finishIdempotencyKey());
         }
 
-        final long now = System.currentTimeMillis();
-        final SessionRecord finished = existing.withFinish(finishIdempotencyKey, now);
+        final ExpiryOutcome expiry = expireIfDueLocked(
+                sessionId, nowMs, maxSessionAgeMs(), correlationId, dispatcher);
+        if (expiry instanceof ExpiryOutcome.Expired) {
+            return new FinishOutcome.SessionExpired(false);
+        }
+        if (expiry instanceof ExpiryOutcome.CleanupFailed) {
+            return new FinishOutcome.SessionExpired(true);
+        }
+
+        final SessionRecord finished = existing.withFinish(finishIdempotencyKey, nowMs);
         if (!sessions.replace(sessionId, existing, finished)) {
             final SessionRecord current = sessions.get(sessionId);
             if (current != null && current.state() == SessionState.FINISHED
                     && Objects.equals(current.finishIdempotencyKey(), finishIdempotencyKey)) {
+                lastRelayedLiveSequences.remove(sessionId);
                 return new FinishOutcome.AlreadyFinished(current);
             }
             return new FinishOutcome.IdempotencyConflict(
                     current != null ? current.finishIdempotencyKey() : null);
         }
+        lastRelayedLiveSequences.remove(sessionId);
         return new FinishOutcome.Finished(finished);
     }
 
     @Override
-    public int activeCount() {
-        return sessions.size();
+    public synchronized ExpiryOutcome expireIfDue(
+            final String sessionId,
+            final long nowMs,
+            final long maxSessionAgeMs,
+            final String correlationId,
+            final AudioChunkDispatcher dispatcher) {
+        return expireIfDueLocked(
+                sessionId, nowMs, maxSessionAgeMs, correlationId, dispatcher);
+    }
+
+    @Override
+    public List<ExpiryOutcome> expireDue(
+            final long nowMs,
+            final long maxSessionAgeMs,
+            final String correlationId,
+            final AudioChunkDispatcher dispatcher) {
+        final List<String> candidates = sessions.values().stream()
+                .filter(InMemoryAudioSessionRegistry::isActive)
+                .filter(record -> isDue(record, nowMs, maxSessionAgeMs))
+                .map(SessionRecord::sessionId)
+                .toList();
+        return candidates.stream()
+                .map(sessionId -> expireIfDue(
+                        sessionId, nowMs, maxSessionAgeMs, correlationId, dispatcher))
+                .toList();
+    }
+
+    @Override
+    public synchronized int activeCount() {
+        return activeCountLocked();
     }
 
     @Override
@@ -210,7 +317,54 @@ public class InMemoryAudioSessionRegistry implements AudioSessionRegistry {
 
     private static String startSignature(final SessionCreateCommand cmd) {
         return cmd.meetingId() + "|" + cmd.deviceId() + "|" + cmd.language() + "|"
+                + cmd.sttProvider() + "|"
+                + cmd.transcriptionMode() + "|"
                 + cmd.audioFormat() + "|" + cmd.sampleRateHz() + "|" + cmd.channels();
+    }
+
+    private ExpiryOutcome expireIfDueLocked(
+            final String sessionId,
+            final long nowMs,
+            final long maxSessionAgeMs,
+            final String correlationId,
+            final AudioChunkDispatcher dispatcher) {
+        final SessionRecord existing = sessions.get(sessionId);
+        if (existing == null) {
+            return new ExpiryOutcome.NotFound();
+        }
+        if (!isActive(existing) || !isDue(existing, nowMs, maxSessionAgeMs)) {
+            return new ExpiryOutcome.NotExpired(existing);
+        }
+
+        try {
+            dispatcher.discardSession(new AudioChunkDispatcher.SessionDiscardCommand(
+                    existing.sessionId(), existing.tenantId(), existing.userId(), correlationId));
+        } catch (final RuntimeException ex) {
+            return new ExpiryOutcome.CleanupFailed(existing, ex.getClass().getSimpleName());
+        }
+
+        sessions.remove(sessionId);
+        lastRelayedLiveSequences.remove(sessionId);
+        return new ExpiryOutcome.Expired(existing);
+    }
+
+    private int activeCountLocked() {
+        return sessions.size();
+    }
+
+    private static boolean isActive(final SessionRecord record) {
+        return record.state() == SessionState.STARTED || record.state() == SessionState.STREAMING;
+    }
+
+    private static boolean isDue(
+            final SessionRecord record, final long nowMs, final long maxSessionAgeMs) {
+        return maxSessionAgeMs >= 0L
+                && nowMs >= record.sessionStartMs()
+                && nowMs - record.sessionStartMs() >= maxSessionAgeMs;
+    }
+
+    private long maxSessionAgeMs() {
+        return props.getBounds().getMaxSessionMinutes() * 60_000L;
     }
 
     private record IdempotencyEntry(String sessionId, String signature) {

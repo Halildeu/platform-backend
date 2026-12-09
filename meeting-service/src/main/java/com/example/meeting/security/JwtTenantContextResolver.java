@@ -26,13 +26,15 @@ import static org.springframework.http.HttpStatus.UNAUTHORIZED;
 @Component
 public class JwtTenantContextResolver implements TenantContextResolver {
 
-    private static final List<String> TENANT_UUID_CLAIMS = List.of(
-            "tenant_id",
-            "tenantId",
-            "organization_id",
-            "organizationId",
+    private static final List<String> CANONICAL_ORG_CLAIMS = List.of(
             "org_id",
             "orgId",
+            "organization_id",
+            "organizationId"
+    );
+    private static final List<String> COMPAT_TENANT_CLAIMS = List.of(
+            "tenant_id",
+            "tenantId",
             "company_uuid",
             "companyUuid"
     );
@@ -40,13 +42,16 @@ public class JwtTenantContextResolver implements TenantContextResolver {
     private static final String COMPANY_TENANT_PREFIX = "company:";
 
     private final UUID localDefaultTenantId;
+    private final boolean enforceClaimConsistency;
     private final Environment environment;
 
     public JwtTenantContextResolver(
             @Value("${meeting.tenant.local-default-tenant-id:}") String localDefaultTenantId,
+            @Value("${meeting.tenant.enforce-claim-consistency:true}") boolean enforceClaimConsistency,
             Environment environment
     ) {
         this.localDefaultTenantId = parseUuid(localDefaultTenantId);
+        this.enforceClaimConsistency = enforceClaimConsistency;
         this.environment = environment;
     }
 
@@ -60,9 +65,7 @@ public class JwtTenantContextResolver implements TenantContextResolver {
         }
         if (authentication.getPrincipal() instanceof Jwt jwt) {
             UUID tenantId = resolveTenantId(jwt);
-            String subject = firstNonBlank(jwt.getSubject(),
-                    jwt.getClaimAsString("email"),
-                    jwt.getClaimAsString("preferred_username"));
+            String subject = jwt.getSubject();
             if (tenantId != null && subject != null && !subject.isBlank()) {
                 return new AdminTenantContext(tenantId, subject, resolveAuthzPrincipal(jwt));
             }
@@ -71,12 +74,10 @@ public class JwtTenantContextResolver implements TenantContextResolver {
     }
 
     /**
-     * The OpenFGA authz principal — MUST mirror
+     * The module-authorization compatibility principal — mirrors
      * {@code MeetingRequireModuleInterceptor#extractUserId}: the {@code userId}
-     * claim when present, otherwise {@code sub}. Keeps the owner-tuple write
-     * and the module gate on the same principal. Falls back to {@code subject}
-     * only if {@code sub} is somehow blank (caller already guaranteed a
-     * non-blank subject above).
+     * claim when present, otherwise {@code sub}. Meeting object ownership uses
+     * the stable {@code subject}/{@code sub} separately.
      */
     private static String resolveAuthzPrincipal(Jwt jwt) {
         Object userIdClaim = jwt.getClaim("userId");
@@ -90,24 +91,80 @@ public class JwtTenantContextResolver implements TenantContextResolver {
     }
 
     private UUID resolveTenantId(Jwt jwt) {
-        for (String claimName : TENANT_UUID_CLAIMS) {
-            String claimValue = claimToString(jwt.getClaim(claimName));
-            UUID parsed = parseUuid(claimValue);
-            if (parsed != null) {
-                return parsed;
-            }
-            UUID numericTenant = parseNumericTenantId(claimValue);
-            if (numericTenant != null) {
-                return numericTenant;
-            }
+        UUID canonicalOrg = resolveUuidAliases(jwt, CANONICAL_ORG_CLAIMS, true);
+        boolean canonicalTransition = canonicalOrg != null && !enforceClaimConsistency;
+        UUID compatibilityTenant = resolveUuidAliases(jwt, COMPAT_TENANT_CLAIMS, !canonicalTransition);
+        UUID companyTenant = resolveCompanyAliases(jwt, !canonicalTransition);
+
+        if (canonicalOrg != null) {
+            mergeTenantClaims(canonicalOrg, compatibilityTenant, enforceClaimConsistency);
+            // `companyTenant` is deliberately NOT compared against the canonical org.
+            //
+            // It is not a rival claim: it is UUID.nameUUIDFromBytes("company:" + legacy
+            // numeric id), a synthetic value in a different identifier namespace. It can
+            // only equal a canonical org UUID in a deployment whose orgs were seeded from
+            // that hash — an assumption stated nowhere and enforced nowhere. Where it does
+            // not hold, every token carrying both claims is rejected forever: this is what
+            // "Conflicting tenant claims" was, on every request to /api/v1/admin/meetings,
+            // for a token whose org_id was correct and whose companyId was "35".
+            //
+            // Nor is the comparison a security control. Both claims are minted by the same
+            // issuer in the same signed token, so anyone able to forge one can forge the
+            // other; the check can only ever catch issuer misconfiguration, and it is the
+            // canonical claim that should win when it does. The org↔tenant_id check above
+            // is kept because those two ARE the same identifier space.
+            //
+            // The company value keeps its job as the fallback below, and keeps being
+            // validated by resolveCompanyAliases (a blank claim is still rejected).
+            return canonicalOrg;
         }
+        return mergeTenantClaims(compatibilityTenant, companyTenant, true);
+    }
+
+    private UUID resolveUuidAliases(Jwt jwt, List<String> claimNames, boolean rejectConflicts) {
+        UUID resolved = null;
+        for (String claimName : claimNames) {
+            Object rawClaim = jwt.getClaim(claimName);
+            if (rawClaim == null) {
+                continue;
+            }
+            String claimValue = claimToString(rawClaim);
+            UUID candidate = parseUuid(claimValue);
+            if (candidate == null) {
+                candidate = parseNumericTenantId(claimValue);
+            }
+            if (candidate == null) {
+                throw new ResponseStatusException(UNAUTHORIZED, "Tenant claim is invalid.");
+            }
+            resolved = mergeTenantClaims(resolved, candidate, rejectConflicts);
+        }
+        return resolved;
+    }
+
+    private UUID resolveCompanyAliases(Jwt jwt, boolean rejectConflicts) {
+        UUID resolved = null;
         for (String claimName : COMPANY_ID_CLAIMS) {
-            String companyId = claimToString(jwt.getClaim(claimName));
-            if (companyId != null && !companyId.isBlank()) {
-                return tenantIdFromCompanyScope(companyId);
+            Object rawClaim = jwt.getClaim(claimName);
+            if (rawClaim == null) {
+                continue;
             }
+            String companyId = claimToString(rawClaim);
+            if (companyId == null || companyId.isBlank()) {
+                throw new ResponseStatusException(UNAUTHORIZED, "Tenant claim is invalid.");
+            }
+            resolved = mergeTenantClaims(resolved, tenantIdFromCompanyScope(companyId), rejectConflicts);
         }
-        return null;
+        return resolved;
+    }
+
+    private static UUID mergeTenantClaims(UUID current, UUID candidate, boolean rejectConflicts) {
+        if (candidate == null) {
+            return current;
+        }
+        if (current != null && !current.equals(candidate) && rejectConflicts) {
+            throw new ResponseStatusException(UNAUTHORIZED, "Conflicting tenant claims.");
+        }
+        return current != null ? current : candidate;
     }
 
     private AdminTenantContext localContextOrReject() {
@@ -159,15 +216,4 @@ public class JwtTenantContextResolver implements TenantContextResolver {
         return UUID.nameUUIDFromBytes((COMPANY_TENANT_PREFIX + companyId.trim()).getBytes(StandardCharsets.UTF_8));
     }
 
-    private static String firstNonBlank(String... values) {
-        if (values == null) {
-            return null;
-        }
-        for (String value : values) {
-            if (value != null && !value.isBlank()) {
-                return value;
-            }
-        }
-        return null;
-    }
 }

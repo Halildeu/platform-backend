@@ -4,6 +4,7 @@ import com.example.audiogateway.dto.AudioChunkPayload;
 import com.example.audiogateway.dto.AudioFormat;
 import com.example.audiogateway.dto.ChunkAdmissionResponse;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -46,12 +47,47 @@ public interface AudioSessionRegistry {
     ChunkOutcome admitChunk(ChunkRecordCommand cmd, AudioChunkDispatcher dispatcher);
 
     /**
+     * Atomically admit one live-WebSocket relay against session-owned live sequence
+     * state. REST's durable chunk baseline is distinct: it may prove that skipped
+     * sequences were durably accepted, but it never marks those sequences as relayed.
+     * The mandatory commit callback runs while the registry lock is held; if it fails,
+     * no live sequence or session state is mutated.
+     */
+    LiveFrameOutcome admitLiveFrame(LiveFrameCommand cmd, LiveFrameCommit commit);
+
+    /**
      * Mark session as FINISHED. Idempotent: same {@code finishIdempotencyKey} returns
      * {@link FinishOutcome.AlreadyFinished} without state mutation.
      */
-    FinishOutcome finish(String sessionId, String finishIdempotencyKey, Long tenantId, Long userId);
+    FinishOutcome finish(
+            String sessionId,
+            String finishIdempotencyKey,
+            Long tenantId,
+            Long userId,
+            long nowMs,
+            String correlationId,
+            AudioChunkDispatcher dispatcher);
 
-    /** Number of currently-tracked sessions (any state). */
+    /**
+     * Atomically discard and remove a session when its server-observed age reaches the
+     * configured maximum. Cleanup runs before removal; a cleanup failure leaves the record
+     * present so a later request or sweep can retry without losing ownership of the leak.
+     */
+    ExpiryOutcome expireIfDue(
+            String sessionId,
+            long nowMs,
+            long maxSessionAgeMs,
+            String correlationId,
+            AudioChunkDispatcher dispatcher);
+
+    /** Proactively expire abandoned sessions that no longer send requests. */
+    List<ExpiryOutcome> expireDue(
+            long nowMs,
+            long maxSessionAgeMs,
+            String correlationId,
+            AudioChunkDispatcher dispatcher);
+
+    /** Number of currently-tracked sessions consuming bounded registry capacity. */
     int activeCount();
 
     /** Bounded capacity (configured via properties). */
@@ -65,12 +101,54 @@ public interface AudioSessionRegistry {
             String meetingId,
             String deviceId,
             String language,
+            String sttProvider,
+            String transcriptionMode,
+            /** Faz 24 gitops#3435 dilim-3 — kullanıcı sözlüğü; boş liste = sözlük yok. */
+            java.util.List<String> contextTerms,
             AudioFormat audioFormat,
             int sampleRateHz,
             int channels,
             String idempotencyKey,
             long sessionStartMs
     ) {
+        public SessionCreateCommand {
+            contextTerms = contextTerms == null
+                    ? java.util.List.of()
+                    : java.util.List.copyOf(contextTerms);
+        }
+
+        public SessionCreateCommand(
+                final Long tenantId,
+                final Long userId,
+                final String meetingId,
+                final String deviceId,
+                final String language,
+                final AudioFormat audioFormat,
+                final int sampleRateHz,
+                final int channels,
+                final String idempotencyKey,
+                final long sessionStartMs) {
+            this(tenantId, userId, meetingId, deviceId, language, "internal", "balanced",
+                    java.util.List.of(), audioFormat,
+                    sampleRateHz, channels, idempotencyKey, sessionStartMs);
+        }
+
+        public SessionCreateCommand(
+                final Long tenantId,
+                final Long userId,
+                final String meetingId,
+                final String deviceId,
+                final String language,
+                final String sttProvider,
+                final AudioFormat audioFormat,
+                final int sampleRateHz,
+                final int channels,
+                final String idempotencyKey,
+                final long sessionStartMs) {
+            this(tenantId, userId, meetingId, deviceId, language, sttProvider, "balanced",
+                    java.util.List.of(), audioFormat, sampleRateHz, channels, idempotencyKey,
+                    sessionStartMs);
+        }
     }
 
     sealed interface CreateOutcome {
@@ -132,6 +210,10 @@ public interface AudioSessionRegistry {
         record IdempotencyConflict() implements ChunkOutcome {
         }
 
+        /** Session reached its server-observed age bound before dispatch. */
+        record SessionExpired(boolean cleanupFailed) implements ChunkOutcome {
+        }
+
         /**
          * Dispatcher reported bounded queue full — caller should retry after the given
          * seconds. NO mutation (Codex {@code 019e8df2} iter-2 B3 atomicity gate).
@@ -144,6 +226,42 @@ public interface AudioSessionRegistry {
          * given seconds. NO mutation.
          */
         record DispatchUnavailable(long retryAfterSeconds) implements ChunkOutcome {
+        }
+    }
+
+    // ----- Live WebSocket frame admission ----------------------------------
+
+    record LiveFrameCommand(
+            String sessionId,
+            Long tenantId,
+            Long userId,
+            long chunkSeq,
+            long acceptedAtMs
+    ) {
+    }
+
+    @FunctionalInterface
+    interface LiveFrameCommit {
+        void beforeCommit(SessionRecord current);
+    }
+
+    sealed interface LiveFrameOutcome {
+        record Accepted(long relayedLiveSeq) implements LiveFrameOutcome {
+        }
+
+        record Duplicate(long lastRelayedLiveSeq) implements LiveFrameOutcome {
+        }
+
+        record Gap(long expectedNextLiveSeq, long actualLiveSeq) implements LiveFrameOutcome {
+        }
+
+        record NotFound() implements LiveFrameOutcome {
+        }
+
+        record OwnerMismatch() implements LiveFrameOutcome {
+        }
+
+        record InvalidState(SessionState currentState) implements LiveFrameOutcome {
         }
     }
 
@@ -163,6 +281,27 @@ public interface AudioSessionRegistry {
         }
 
         record OwnerMismatch() implements FinishOutcome {
+        }
+
+        /** Session reached its server-observed age bound before terminal flush. */
+        record SessionExpired(boolean cleanupFailed) implements FinishOutcome {
+        }
+    }
+
+    // ----- Server-side expiry outcome ------------------------------------
+
+    sealed interface ExpiryOutcome {
+        record Expired(SessionRecord record) implements ExpiryOutcome {
+        }
+
+        /** Cleanup failed; the registry deliberately retained the record for retry. */
+        record CleanupFailed(SessionRecord record, String errorType) implements ExpiryOutcome {
+        }
+
+        record NotExpired(SessionRecord record) implements ExpiryOutcome {
+        }
+
+        record NotFound() implements ExpiryOutcome {
         }
     }
 }

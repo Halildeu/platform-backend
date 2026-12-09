@@ -13,6 +13,7 @@ import com.example.permission.repository.PermissionRepository;
 import com.example.permission.repository.RolePermissionRepository;
 import com.example.permission.repository.RoleRepository;
 import com.example.permission.service.RolePermissionGranuleDefaults;
+import com.example.permission.service.PermissionModulePolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.CommandLineRunner;
@@ -171,6 +172,35 @@ public class PermissionDataInitializer implements CommandLineRunner {
     private static final GranuleSeed TRANSCRIPT_ADMIN_GRANULE = new GranuleSeed(
             PermissionType.MODULE, "TRANSCRIPT", GrantType.MANAGE);
 
+    /**
+     * Endpoint Admin is a platform-admin surface. Keep the legacy lowercase
+     * object id because endpoint-admin-service checks
+     * {@code module:endpoint-admin}; TupleSyncService writes the key verbatim.
+     * The dedicated ENDPOINT_ADMIN_VIEWER role remains the least-privilege
+     * delegation path for non-admin users.
+     */
+    private static final GranuleSeed ENDPOINT_ADMIN_ADMIN_GRANULE = new GranuleSeed(
+            PermissionType.MODULE, "endpoint-admin", GrantType.MANAGE);
+
+    /**
+     * Slice F (#2555 body-D long-term fix) — data_access.scope grant/revoke
+     * surface. {@code AccessScopeController} uses
+     * {@code @RequireModule("ACCESS", "can_manage")}, so every admin needs
+     * a {@code module:ACCESS can_manage user:<adminId>} FGA tuple to reach
+     * the endpoint. Prior state: no bootstrap seed → every admin persona
+     * needed a manual `UPDATE ... role='ADMIN'` + explicit grant, and the
+     * canonical d35-admin persona could not open the "grant module access"
+     * flow in the admin UI. Same "ADMIN has every core platform module"
+     * contract as IMPERSONATION_AUDIT / MEETING / TRANSCRIPT / endpoint-admin.
+     *
+     * <p>ACCESS is deliberately NOT in {@link PermissionModulePolicy}'s
+     * EXPLICIT_GRANT_ONLY_MODULES set — the module is a platform-admin
+     * surface, not a sensitive tenant-owned granule like INTERVIEW_EVIDENCE
+     * or ATS. Implicit ADMIN expansion is safe here.
+     */
+    private static final GranuleSeed ACCESS_ADMIN_GRANULE = new GranuleSeed(
+            PermissionType.MODULE, "ACCESS", GrantType.MANAGE);
+
     private static final Map<String, List<GranuleSeed>> DEFAULT_ROLE_GRANULES = Map.ofEntries(
             Map.entry("ADMIN",           buildAdminGranules()),
             Map.entry("REPORT_MANAGER",  combine(
@@ -205,7 +235,8 @@ public class PermissionDataInitializer implements CommandLineRunner {
      * ADMIN granule seed list = dashboard MANAGE (HR + Finans) + report_group
      * MANAGE (R16 PR-B-2) + dedicated IMPERSONATION_AUDIT MANAGE module
      * grant (PR-D2) + SUGGESTIONS / ETHIC MANAGE module grants + Faz 24
-     * MEETING / TRANSCRIPT MANAGE module grants (ADR-0041 §5).
+     * MEETING / TRANSCRIPT MANAGE module grants (ADR-0041 §5) + the
+     * endpoint-admin MANAGE platform-admin grant.
      */
     private static List<GranuleSeed> buildAdminGranules() {
         List<GranuleSeed> out = new ArrayList<>(buildDashboardGranules(
@@ -219,7 +250,17 @@ public class PermissionDataInitializer implements CommandLineRunner {
         // meeting-service (#410) + transcript-service (#411).
         out.add(MEETING_ADMIN_GRANULE);
         out.add(TRANSCRIPT_ADMIN_GRANULE);
-        return List.copyOf(out);
+        out.add(ENDPOINT_ADMIN_ADMIN_GRANULE);
+        // Slice F (#2555 body-D long-term fix): data_access.scope surface —
+        // AccessScopeController requires module:ACCESS can_manage; without
+        // this seed every admin needed a manual FGA tuple write.
+        out.add(ACCESS_ADMIN_GRANULE);
+        // Defense in depth: an explicit-grant-only module must not become an
+        // ADMIN seed merely because a future catalog/admin list is broadened.
+        return out.stream()
+                .filter(seed -> seed.type() != PermissionType.MODULE
+                        || PermissionModulePolicy.allowsImplicitAdminExpansion(seed.key()))
+                .toList();
     }
 
     @SafeVarargs

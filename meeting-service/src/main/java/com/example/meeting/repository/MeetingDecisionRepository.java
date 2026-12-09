@@ -33,6 +33,19 @@ public interface MeetingDecisionRepository extends JpaRepository<MeetingDecision
     @Query("""
             select d
             from MeetingDecision d
+            where d.analysisRunId = :analysisRunId
+              and d.meetingId = :meetingId
+              and (d.orgId = :orgId or (d.orgId is null and d.tenantId = :orgId))
+            order by d.ordinal asc, d.id asc
+            """)
+    List<MeetingDecision> findByAnalysisRunIdAndMeetingIdVisibleToOrg(
+            @Param("analysisRunId") UUID analysisRunId,
+            @Param("meetingId") UUID meetingId,
+            @Param("orgId") UUID orgId);
+
+    @Query("""
+            select d
+            from MeetingDecision d
             where d.id = :id
               and d.meetingId = :meetingId
               and (d.orgId = :orgId or (d.orgId is null and d.tenantId = :orgId))
@@ -46,11 +59,12 @@ public interface MeetingDecisionRepository extends JpaRepository<MeetingDecision
             select d.id
             from MeetingDecision d
             where d.createdAt < :cutoff
+              and d.analysisRunId is null
             order by d.createdAt asc, d.id asc
             """)
     List<UUID> findExpiredIds(@Param("cutoff") Instant cutoff, Pageable pageable);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("delete from MeetingDecision d where d.id in :ids")
+    @Query("delete from MeetingDecision d where d.id in :ids and d.analysisRunId is null")
     int deleteByIdIn(@Param("ids") Collection<UUID> ids);
 }

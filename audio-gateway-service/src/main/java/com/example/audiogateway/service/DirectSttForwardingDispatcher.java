@@ -4,6 +4,7 @@ import com.example.audiogateway.config.AudioGatewayProperties;
 import com.example.audiogateway.dto.AudioFormat;
 import com.example.audiogateway.dto.TranscriptResult;
 import com.example.audiogateway.service.AudioGatewayAuditSink.AuditEvent;
+import com.example.audiogateway.service.AudioChunkDispatcher.SessionDiscardCommand;
 
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -16,16 +17,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.MediaType;
-import org.springframework.http.client.MultipartBodyBuilder;
-import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
-import org.springframework.web.util.UriComponentsBuilder;
 
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
+import reactor.util.retry.Retry;
 
 /**
  * Direct-STT forwarding dispatcher — Faz 24 issue #182 CORE (architecture "A").
@@ -88,19 +86,88 @@ public class DirectSttForwardingDispatcher
     private static final Logger log = LoggerFactory.getLogger(DirectSttForwardingDispatcher.class);
 
     private static final String METRIC_PREFIX = "audio_gateway_direct_stt_";
-    private static final String AUDIO_PART = "audio";
-
     private final AudioChunkDispatcher delegate;
     private final AudioGatewayAuditSink auditSink;
     private final DirectSttTranscriptResultSink transcriptResultSink;
-    private final WebClient webClient;
+    private final DirectSttProviderRegistry providerRegistry;
     private final AudioGatewayProperties.DirectStt cfg;
     private final MeterRegistry meters;
     private final Semaphore inFlight;
+    private final DirectSttAudioWindowAggregator aggregator;
+    /** The #428 audio bound: how much PCM this process still owes a terminal path, per session. */
+    private final DirectSttAudioAccountant accountant;
+    /** Retry-After seconds for the two audio-bound refusals. Shared with the Redis path's
+     *  vocabulary on purpose: a client sees one 429/503 contract, whichever gate refused. */
+    private final long queueFullRetryAfterSeconds;
+    private final long unavailableRetryAfterSeconds;
     private final Scheduler forwardScheduler;
     private final Scheduler transcriptSinkScheduler;
-    private final String transcribeUri;
 
+    public DirectSttForwardingDispatcher(
+            final AudioChunkDispatcher delegate,
+            final AudioGatewayAuditSink auditSink,
+            final DirectSttTranscriptResultSink transcriptResultSink,
+            final DirectSttProviderRegistry providerRegistry,
+            final AudioGatewayProperties properties,
+            final MeterRegistry meters) {
+        this.delegate = delegate;
+        this.auditSink = auditSink;
+        this.transcriptResultSink = transcriptResultSink;
+        this.providerRegistry = providerRegistry;
+        this.cfg = properties.getDirectStt();
+        this.meters = meters;
+        this.inFlight = new Semaphore(cfg.getMaxInFlight());
+        this.aggregator = new DirectSttAudioWindowAggregator(
+                cfg.getAggregation().getWindowSeconds(),
+                cfg.getAggregation().getMaxBufferedSessions());
+        // #836 landed maxBufferedSeconds as config and validated it; this is the
+        // enforcement site that config was always for.
+        this.accountant = new DirectSttAudioAccountant(
+                properties.getBounds().getMaxBufferedSeconds());
+        this.queueFullRetryAfterSeconds = properties.getDispatcher().getQueueFullRetryAfterSeconds();
+        this.unavailableRetryAfterSeconds = properties.getDispatcher().getUnavailableRetryAfterSeconds();
+        // Dedicated bounded scheduler — the "leave the admission monitor now" boundary.
+        // Bounded so a slow/down live-stt cannot spawn unbounded threads; the Semaphore is
+        // the real in-flight cap, this just hands work off the monitor thread.
+        this.forwardScheduler = Schedulers.newBoundedElastic(
+                Math.max(1, cfg.getMaxInFlight()),
+                Math.max(1, cfg.getMaxInFlight()),
+                "direct-stt-forward");
+        this.transcriptSinkScheduler = Schedulers.newBoundedElastic(
+                Math.max(1, cfg.getMaxInFlight()),
+                Math.max(6, cfg.getMaxInFlight() * 6),
+                "direct-stt-transcript-sink");
+        // In-flight gauge from the semaphore (used permits = configured - available).
+        meters.gauge(METRIC_PREFIX + "in_flight", this,
+                d -> (double) (cfg.getMaxInFlight() - d.inFlight.availablePermits()));
+        meters.gauge(METRIC_PREFIX + "aggregation_active_sessions", aggregator,
+                DirectSttAudioWindowAggregator::activeSessions);
+        // Low cardinality: totals only, never a per-session label.
+        meters.gauge(METRIC_PREFIX + "audio_bound_reserved_frames", accountant,
+                DirectSttAudioAccountant::totalReservedFrames);
+        meters.gauge(METRIC_PREFIX + "audio_bound_active_sessions", accountant,
+                a -> (double) a.activeSessions());
+        meters.gauge(METRIC_PREFIX + "audio_bound_negative_invariant_total", accountant,
+                DirectSttAudioAccountant::negativeInvariantBreaches);
+        meters.gauge(METRIC_PREFIX + "aggregation_buffered_bytes", aggregator,
+                DirectSttAudioWindowAggregator::bufferedBytes);
+        providerRegistry.selectableProviderIds().forEach(provider -> meters.gauge(
+                METRIC_PREFIX + "provider_active",
+                Tags.of("provider", provider),
+                this,
+                ignored -> 1.0d));
+        // Runtime acceptance scrapes a zero baseline before the first chunk.
+        // Register these counters eagerly so "no event yet" is observable as 0
+        // instead of being indistinguishable from missing instrumentation.
+        counter("aggregation_chunks_buffered");
+        counter("aggregation_dropped_capacity");
+        counter("aggregation_shutdown_discarded_sessions");
+        counter("aggregation_shutdown_discarded_bytes");
+        counter("aggregation_session_discarded");
+        counter("aggregation_session_discarded_bytes");
+    }
+
+    /** Compatibility seam for existing internal-provider tests and callers. */
     public DirectSttForwardingDispatcher(
             final AudioChunkDispatcher delegate,
             final AudioGatewayAuditSink auditSink,
@@ -108,81 +175,295 @@ public class DirectSttForwardingDispatcher
             final WebClient webClient,
             final AudioGatewayProperties properties,
             final MeterRegistry meters) {
-        this.delegate = delegate;
-        this.auditSink = auditSink;
-        this.transcriptResultSink = transcriptResultSink;
-        this.webClient = webClient;
-        this.cfg = properties.getDirectStt();
-        this.meters = meters;
-        this.inFlight = new Semaphore(cfg.getMaxInFlight());
-        this.transcribeUri = cfg.getTranscribeUrl().trim();
-        // Dedicated bounded scheduler — the "leave the admission monitor now" boundary.
-        // Bounded so a slow/down live-stt cannot spawn unbounded threads; the Semaphore is
-        // the real in-flight cap, this just hands work off the monitor thread.
-        this.forwardScheduler = Schedulers.newBoundedElastic(
-                Math.max(1, cfg.getMaxInFlight()),
-                Integer.MAX_VALUE,
-                "direct-stt-forward");
-        this.transcriptSinkScheduler = Schedulers.newBoundedElastic(
-                Math.max(1, cfg.getMaxInFlight()),
-                Integer.MAX_VALUE,
-                "direct-stt-transcript-sink");
-        // In-flight gauge from the semaphore (used permits = configured - available).
-        meters.gauge(METRIC_PREFIX + "in_flight", this,
-                d -> (double) (cfg.getMaxInFlight() - d.inFlight.availablePermits()));
+        this(
+                delegate,
+                auditSink,
+                transcriptResultSink,
+                new DirectSttProviderRegistry(
+                        java.util.List.of(new InternalDirectSttTranscriptionClient(
+                                webClient, properties.getDirectStt())),
+                        properties.getDirectStt()),
+                properties,
+                meters);
     }
 
     @Override
     public DispatchOutcome dispatch(final ChunkDispatchCommand cmd) {
-        // (1) Base dispatcher first — preserve its backpressure + atomicity gate.
-        final DispatchOutcome base = delegate.dispatch(cmd);
-        if (!(base instanceof DispatchOutcome.Accepted)) {
-            return base;
+        if ("realtime".equals(cmd.transcriptionMode())) {
+            counter("durable_audio_only", "provider", safeProviderLabel(cmd.sttProvider()))
+                    .increment();
+            return delegate.dispatch(cmd);
         }
-
-        // (2) Bounded in-flight — non-blocking acquire on the admission monitor.
-        if (!inFlight.tryAcquire()) {
-            counter("dropped_saturation").increment();
-            log.warn("Direct-STT forward dropped (in-flight saturated, maxInFlight={}) {}",
-                    cfg.getMaxInFlight(), kv(cmd));
-            return base; // best-effort: admission unaffected
+        try {
+            providerRegistry.require(cmd.sttProvider());
+        } catch (final IllegalArgumentException | IllegalStateException ex) {
+            counter("provider_unavailable", "provider", safeProviderLabel(cmd.sttProvider()))
+                    .increment();
+            return new DispatchOutcome.Unavailable(unavailableRetryAfterSeconds);
         }
+        // The audio bound (#428 / platform-ai#257) is charged BEFORE the delegate — this is
+        // the ordering fix. The delegate in Redis mode is RedisStreamsAudioChunkDispatcher,
+        // whose dispatch() performs the XADD; charging afterwards let a 429/503 refusal
+        // return to the client while a Redis descriptor had ALREADY been written, and the
+        // retry re-XADD'd the same chunk (orphan descriptor, XLEN/XPENDING inflation). The
+        // registry has already made the replay/idempotency decision before dispatch() is
+        // called, so a replayed chunk never reaches this line — reserving here is safe and a
+        // refused chunk truly leaves no trace: the delegate is not invoked at all.
+        final DirectSttAudioAccountant.ReserveOutcome reserved = accountant.reserve(
+                cmd.tenantId(), cmd.sessionId(), cmd.audioFormat(),
+                cmd.sampleRateHz(), cmd.channels(), cmd.payload().length());
 
-        // (3) Copy raw audio off the request-scoped read-only buffer BEFORE the async hop.
+        return switch (reserved) {
+            case DirectSttAudioAccountant.ReserveOutcome.OverLimit over -> {
+                // Measured refusal: the session is holding its bound. 429 + Retry-After;
+                // the client retries once the in-flight windows drain. Delegate NOT called.
+                counter("audio_bound_over_limit").increment();
+                log.warn("Direct-STT audio bound reached; rejecting chunk reservedFrames={} "
+                                + "requestedFrames={} limitFrames={} {}",
+                        over.reservedFrames(), over.requestedFrames(), over.limitFrames(), kv(cmd));
+                yield new DispatchOutcome.QueueFull(queueFullRetryAfterSeconds);
+            }
+            case DirectSttAudioAccountant.ReserveOutcome.Unmeterable unknown -> {
+                // NOT "there is room". Admitting audio whose duration we cannot derive is
+                // how an unbounded buffer grows while the gauge reads zero, so this is an
+                // explicit 503 rather than a silent pass. Delegate NOT called (no XADD).
+                counter("audio_capacity_unknown", "reason", unknownReasonLabel(cmd)).increment();
+                log.warn("Direct-STT capacity unmeterable ({}); rejecting chunk {}",
+                        unknown.reason(), kv(cmd));
+                yield new DispatchOutcome.Unavailable(unavailableRetryAfterSeconds);
+            }
+            case DirectSttAudioAccountant.ReserveOutcome.Reserved ok -> {
+                // Reservation held. Now the base gate (Redis XADD / NoOp).
+                final DispatchOutcome base;
+                try {
+                    base = delegate.dispatch(cmd);
+                } catch (final RuntimeException ex) {
+                    // A delegate should normally return Unavailable, but an unexpected
+                    // fail-loud exception must not strand the charge before it propagates.
+                    refund(cmd, ok.frames());
+                    throw ex;
+                }
+                if (!(base instanceof DispatchOutcome.Accepted)) {
+                    // The base gate refused (QueueFull/Unavailable). No bytes are queued for
+                    // a chunk it rejected, so the reservation must be released terminally —
+                    // otherwise a base-side backpressure refusal would leak capacity.
+                    refund(cmd, ok.frames());
+                    yield base;
+                }
+                dispatchReserved(cmd, ok.frames());
+                yield base;
+            }
+        };
+    }
+
+    /** The chunk is paid for; move its bytes into the aggregator or straight to a forward. */
+    private void dispatchReserved(final ChunkDispatchCommand cmd, final long chunkFrames) {
         final byte[] audio;
         try {
             audio = copyBytes(cmd.payload().bytes(), cmd.payload().length());
         } catch (final RuntimeException ex) {
-            inFlight.release();
+            // The bytes never made it in, so the charge must not stand.
+            refund(cmd, chunkFrames);
             counter("exception").increment();
             log.warn("Direct-STT byte copy failed err={} {}", ex.getClass().getSimpleName(), kv(cmd));
-            return base; // never break admission
+            return;
         }
 
-        // (4) Hand off the monitor immediately; build the request inside forward().
-        final ForwardTask task = new ForwardTask(
-                audio, cmd.sessionId(), cmd.tenantId(), cmd.userId(), cmd.chunkSeq(),
-                cmd.chunkStartedAtMs(), cmd.meetingId(), cmd.deviceId(), cmd.language(), cmd.audioFormat().name(),
-                cmd.sampleRateHz(), cmd.channels(), cmd.correlationId(), cmd.payload().sha256(),
-                cmd.payload().length());
-        try {
-            forwardScheduler.schedule(() -> forward(task));
-        } catch (final RuntimeException ex) {
-            // Scheduler rejected (e.g. shutting down) — release permit, do not break admission.
-            inFlight.release();
-            counter("exception").increment();
-            log.warn("Direct-STT schedule rejected err={} {}", ex.getClass().getSimpleName(), kv(cmd));
+        if (cfg.getAggregation().isEnabled()) {
+            // The aggregator now owns these frames; each window it emits refunds its own.
+            appendAggregated(cmd, audio, chunkFrames);
+        } else {
+            // No aggregation: the chunk IS the unit that leaves, so it carries its own refund.
+            scheduleForward(chunkTask(cmd, audio, chunkFrames));
         }
+    }
 
-        // (5) Return immediately — never await the HTTP response.
-        return base;
+    /** Low-cardinality reason label — never the session id, never the raw byte length. */
+    private static String unknownReasonLabel(final ChunkDispatchCommand cmd) {
+        if (cmd.audioFormat() != AudioFormat.PCM16) {
+            return "non_pcm16_format";
+        }
+        if (cmd.sampleRateHz() <= 0 || cmd.channels() <= 0) {
+            return "invalid_pcm_params";
+        }
+        return "partial_frame";
+    }
+
+    private void refund(final ChunkDispatchCommand cmd, final long frames) {
+        accountant.refundHandle(cmd.tenantId(), cmd.sessionId(), frames).release();
+    }
+
+    @Override
+    public void finishSession(final SessionFinishCommand cmd) {
+        if (cfg.getAggregation().isEnabled()) {
+            aggregator.finish(cmd).ifPresent(window -> {
+                counter("aggregation_windows_flushed", "reason", "finish").increment();
+                recordWindowMetrics(window);
+                scheduleForward(windowTask(window, "finish"));
+            });
+        }
+        delegate.finishSession(cmd);
+    }
+
+    @Override
+    public void discardSession(final SessionDiscardCommand cmd) {
+        if (cfg.getAggregation().isEnabled()) {
+            switch (aggregator.discard(cmd)) {
+                case DirectSttAudioWindowAggregator.DiscardOutcome.Discarded discarded -> {
+                    accountant.refundHandle(
+                            cmd.tenantId(), cmd.sessionId(), discarded.frames()).release();
+                    counter("aggregation_session_discarded").increment();
+                    counter("aggregation_session_discarded_bytes").increment(discarded.bytes());
+                    log.info("Direct-STT session tail discarded on server terminal sessionId={} "
+                                    + "correlationId={} bytes={}",
+                            cmd.sessionId(), nullSafe(cmd.correlationId()), discarded.bytes());
+                }
+                case DirectSttAudioWindowAggregator.DiscardOutcome.NotFound ignored -> {
+                    // Idempotent retry or a session whose full window already left the aggregator.
+                }
+                case DirectSttAudioWindowAggregator.DiscardOutcome.OwnerMismatch ignored ->
+                        throw new IllegalStateException(
+                                "Direct-STT session discard owner mismatch for " + cmd.sessionId());
+            }
+        }
+        delegate.discardSession(cmd);
     }
 
     /** Dispose the dedicated scheduler on context shutdown (graceful resource hygiene). */
     @Override
     public void destroy() {
+        final DirectSttAudioWindowAggregator.DiscardSummary discarded = aggregator.discardAll();
+        // The buffered audio and its reservations go together, which is the whole reason a
+        // process-local counter is safe here: nothing durable is left believing in bytes
+        // that no longer exist.
+        accountant.close();
+        if (discarded.sessions() > 0) {
+            counter("aggregation_shutdown_discarded_sessions").increment(discarded.sessions());
+            counter("aggregation_shutdown_discarded_bytes").increment(discarded.bytes());
+            log.warn("Direct-STT shutdown discarded buffered PCM tails sessions={} bytes={}; "
+                            + "clients must finish sessions before rollout",
+                    discarded.sessions(), discarded.bytes());
+        }
         forwardScheduler.dispose();
         transcriptSinkScheduler.dispose();
+    }
+
+    private void appendAggregated(
+            final ChunkDispatchCommand cmd, final byte[] audio, final long chunkFrames) {
+        try {
+            final DirectSttAudioWindowAggregator.AppendResult result =
+                    aggregator.append(cmd, audio);
+            if (result.capacityExceeded()) {
+                // The aggregator refused the bytes, so nothing is holding them: refund.
+                refund(cmd, chunkFrames);
+                counter("aggregation_dropped_capacity").increment();
+                log.warn("Direct-STT aggregation capacity exceeded (maxBufferedSessions={}) {}",
+                        cfg.getAggregation().getMaxBufferedSessions(), kv(cmd));
+                return;
+            }
+            counter("aggregation_chunks_buffered").increment();
+            result.windows().forEach(window -> {
+                counter("aggregation_windows_flushed", "reason", "window_full").increment();
+                recordWindowMetrics(window);
+                scheduleForward(windowTask(window, "window_full"));
+            });
+        } catch (final RuntimeException ex) {
+            // The append's outcome is unknown, so the safest accounting is to refund this
+            // chunk: an over-refund would alarm loudly (negative invariant), whereas a
+            // leaked charge would silently shrink the session's bound for the rest of its life.
+            refund(cmd, chunkFrames);
+            counter("aggregation_error").increment();
+            log.warn("Direct-STT aggregation failed err={} {}",
+                    ex.getClass().getSimpleName(), kv(cmd));
+        } finally {
+            java.util.Arrays.fill(audio, (byte) 0);
+        }
+    }
+
+    private void scheduleForward(final ForwardTask task) {
+        if (!inFlight.tryAcquire()) {
+            // Saturation drop is a terminal path: these bytes are never going anywhere.
+            task.refund().release();
+            counter("dropped_saturation").increment();
+            log.warn("Direct-STT forward dropped (in-flight saturated, maxInFlight={}) {}",
+                    cfg.getMaxInFlight(), kv(task));
+            clearAudio(task);
+            return;
+        }
+        try {
+            forwardScheduler.schedule(() -> forward(task));
+        } catch (final RuntimeException ex) {
+            inFlight.release();
+            task.refund().release();
+            clearAudio(task);
+            counter("exception").increment();
+            log.warn("Direct-STT schedule rejected err={} {}",
+                    ex.getClass().getSimpleName(), kv(task));
+        }
+    }
+
+    private ForwardTask chunkTask(
+            final ChunkDispatchCommand cmd, final byte[] audio, final long chunkFrames) {
+        final int durationMs = cmd.audioFormat() == AudioFormat.PCM16
+                ? pcmDurationMs(audio.length, cmd.sampleRateHz(), cmd.channels())
+                : 0;
+        return new ForwardTask(
+                // No aggregation window here, so there is no sequence space to name.
+                audio, 0L, cmd.sessionId(), cmd.tenantId(), cmd.userId(),
+                cmd.chunkSeq(), cmd.chunkSeq(), cmd.chunkSeq(),
+                cmd.chunkStartedAtMs(), durationMs, "chunk",
+                cmd.meetingId(), cmd.deviceId(), cmd.language(), cmd.sttProvider(),
+                cmd.audioFormat().name(),
+                cmd.sampleRateHz(), cmd.channels(), cmd.correlationId(), cmd.payload().sha256(),
+                cmd.payload().length(),
+                accountant.refundHandle(cmd.tenantId(), cmd.sessionId(), chunkFrames));
+    }
+
+    /**
+     * The task for a flushed window, carrying the refund for the frames IT holds.
+     *
+     * <p>Not the frames of any one chunk: the aggregator slices chunks at window
+     * boundaries, so this window's audio may come from several chunks and a chunk's audio
+     * may leave in several windows. Charges and refunds only agree in total — which is
+     * also what makes the aggregator to queued/in-flight hand-off carry the same
+     * reservation rather than count a second one.
+     */
+    private ForwardTask windowTask(
+            final DirectSttAudioWindowAggregator.AudioWindow window,
+            final String flushReason) {
+        final long windowFrames = DirectSttAudioAccountant.framesIn(window.audio().length, window.channels());
+        if (windowFrames < 0) {
+            // framesIn returns -1 only for a non-whole-frame window — which cannot happen
+            // today because reserve() rejects partial frames up front, so a window is always
+            // built from whole-frame chunks. If it ever did, flooring the refund to 0 would
+            // silently leak the charge (the reservation never comes back and the session's
+            // bound shrinks for its whole life). Fail loud instead of hiding it.
+            throw new IllegalStateException(
+                    "Window has non-whole-frame audio (bytes=" + window.audio().length
+                            + ", channels=" + window.channels() + ") — refund would be ambiguous");
+        }
+        return new ForwardTask(
+                window.audio(), window.epoch(), window.sessionId(), window.tenantId(),
+                window.userId(),
+                window.windowSeq(), window.firstChunkSeq(), window.lastChunkSeq(),
+                window.startedAtMs(), window.durationMs(), flushReason,
+                window.meetingId(), window.deviceId(), window.language(), window.sttProvider(),
+                AudioFormat.PCM16.name(),
+                window.sampleRateHz(), window.channels(), window.correlationId(), window.sha256(),
+                window.audio().length,
+                accountant.refundHandle(window.tenantId(), window.sessionId(), windowFrames));
+    }
+
+    private void recordWindowMetrics(final DirectSttAudioWindowAggregator.AudioWindow window) {
+        meters.summary(METRIC_PREFIX + "aggregation_window_bytes").record(window.audio().length);
+        meters.summary(METRIC_PREFIX + "aggregation_window_duration_ms")
+                .record(window.durationMs());
+    }
+
+    private static int pcmDurationMs(
+            final int byteLength, final int sampleRateHz, final int channels) {
+        final long bytesPerSecond = (long) sampleRateHz * channels * 2L;
+        return bytesPerSecond <= 0 ? 0 : (int) ((byteLength * 1000L) / bytesPerSecond);
     }
 
     /**
@@ -194,56 +475,47 @@ public class DirectSttForwardingDispatcher
         final AtomicBoolean released = new AtomicBoolean(false);
 
         try {
-            if (!emitComputePlaneAudit(task)) {
+            final DirectSttTranscriptionClient transcriptionClient =
+                    providerRegistry.require(task.sttProvider());
+            if (!emitComputePlaneAudit(task, transcriptionClient)) {
+                // Audit refused, so the audio never leaves — a terminal path like any other.
+                task.refund().release();
+                clearAudio(task);
                 releaseOnce(released);
                 return;
             }
             counter("attempted").increment();
 
-            final MultipartBodyBuilder body = new MultipartBodyBuilder();
             final AudioFormat audioFormat = AudioFormat.valueOf(task.audioFormat());
-            final byte[] partBytes;
-            final String partFilename;
-            final MediaType partContentType;
-            if (audioFormat == AudioFormat.PCM16) {
-                // live-stt cannot decode headerless raw PCM — proven live: raw PCM is rejected
-                // with HTTP 400 whether labelled application/octet-stream, audio/L16, or
-                // audio/wav; only a real WAV container (audio/wav) returns 200. The recorder
-                // uploads raw PCM16 (X-Audio-Format: PCM16), so wrap it into a self-describing
-                // WAV container using the session's PCM params and forward as audio/wav.
-                partBytes = WavEncoder.pcm16ToWav(task.audio(), task.sampleRateHz(), task.channels());
-                partFilename = audioFilename(AudioFormat.WAV);
-                partContentType = MediaType.parseMediaType(AudioFormat.WAV.mediaType());
-            } else {
-                partBytes = task.audio();
-                partFilename = audioFilename(audioFormat);
-                partContentType = MediaType.parseMediaType(audioFormat.mediaType());
-            }
-            body.part(AUDIO_PART, new NamedByteArrayResource(partBytes, partFilename))
-                    .contentType(partContentType);
+            final DirectSttTranscriptionRequest request = new DirectSttTranscriptionRequest(
+                    task.audio(),
+                    audioFormat,
+                    task.sampleRateHz(),
+                    task.channels(),
+                    task.meetingId(),
+                    task.sessionId(),
+                    task.deviceId(),
+                    task.language(),
+                    task.audioDurationMs());
 
-            final String uri = UriComponentsBuilder.fromUriString(transcribeUri)
-                    .queryParam("meeting_id", nullSafe(task.meetingId()))
-                    .queryParam("session_id", nullSafe(task.sessionId()))
-                    .queryParam("device_id", nullSafe(task.deviceId()))
-                    .queryParam("language", nullSafe(task.language()))
-                    .build()
-                    .toUriString();
-
-            webClient.post()
-                    .uri(uri)
-                    .contentType(MediaType.MULTIPART_FORM_DATA)
-                    .body(BodyInserters.fromMultipartData(body.build()))
-                    .retrieve()
-                    .bodyToMono(TranscriptResult.class)
+            transcriptionClient.transcribe(request)
                     .timeout(Duration.ofMillis(cfg.getResponseTimeoutMs()))
+                    .flatMap(result -> persistTranscriptResult(result, task))
                     .publishOn(forwardScheduler)
-                    .doFinally(signal -> releaseOnce(released))
+                    // doFinally covers EVERY terminal signal — success, error, timeout and
+                    // cancel — which is exactly the set the audio bound must refund on.
+                    .doFinally(signal -> {
+                        task.refund().release();
+                        clearAudio(task);
+                        releaseOnce(released);
+                    })
                     .subscribe(
                             result -> onSuccess(result, task),
                             error -> onError(error, task));
         } catch (final RuntimeException ex) {
             // Synchronous build/subscribe failure — release here (doFinally never ran).
+            task.refund().release();
+            clearAudio(task);
             releaseOnce(released);
             counter("exception").increment();
             log.warn("Direct-STT forward setup failed err={} {}",
@@ -251,7 +523,9 @@ public class DirectSttForwardingDispatcher
         }
     }
 
-    private boolean emitComputePlaneAudit(final ForwardTask task) {
+    private boolean emitComputePlaneAudit(
+            final ForwardTask task,
+            final DirectSttTranscriptionClient transcriptionClient) {
         try {
             auditSink.emit(new AuditEvent.ChunkForwardedToComputePlane(
                     task.sessionId(),
@@ -260,7 +534,14 @@ public class DirectSttForwardingDispatcher
                     task.meetingId(),
                     task.deviceId(),
                     task.language(),
-                    task.chunkSeq(),
+                    task.lastChunkSeq(),
+                    task.windowSeq(),
+                    task.firstChunkSeq(),
+                    task.lastChunkSeq(),
+                    task.chunkStartedAtMs(),
+                    task.chunkStartedAtMs() + task.audioDurationMs(),
+                    task.audioDurationMs(),
+                    task.flushReason(),
                     task.audioFormat(),
                     task.sampleRateHz(),
                     task.channels(),
@@ -268,7 +549,7 @@ public class DirectSttForwardingDispatcher
                     task.length(),
                     task.correlationId(),
                     System.currentTimeMillis(),
-                    "live-stt"));
+                    transcriptionClient.computePlaneId()));
             return true;
         } catch (final Exception ex) {
             counter("audit_blocked").increment();
@@ -280,6 +561,10 @@ public class DirectSttForwardingDispatcher
 
     private void onSuccess(final TranscriptResult result, final ForwardTask task) {
         counter("success").increment();
+        if (result != null && result.elapsedMs() != null && task.audioDurationMs() > 0) {
+            meters.summary(METRIC_PREFIX + "real_time_factor")
+                    .record(result.elapsedMs() / task.audioDurationMs());
+        }
         // PII-safe: metadata + sizes ONLY — never transcript text or segments.
         log.info("Direct-STT transcript received {} textLen={} sttLang={} elapsedMs={} model={}",
                 kv(task),
@@ -287,11 +572,15 @@ public class DirectSttForwardingDispatcher
                 result == null ? null : result.language(),
                 result == null ? null : result.elapsedMs(),
                 result == null ? null : result.model());
-        routeTranscript(result, task);
     }
 
     private void onError(final Throwable error, final ForwardTask task) {
         // Order matters: timeout → real HTTP status (4xx/5xx) → connection/transport → other.
+        if (error instanceof TranscriptResultDeliveryException) {
+            counter("transcript_delivery_failed").increment();
+            log.warn("Direct-STT transcript delivery failed after STT success {}", kv(task));
+            return;
+        }
         if (error instanceof java.util.concurrent.TimeoutException
                 || causeContains(error, "TimeoutException")) {
             counter("timeout").increment();
@@ -324,35 +613,45 @@ public class DirectSttForwardingDispatcher
         log.warn("Direct-STT forward failed err={} {}", error.getClass().getSimpleName(), kv(task));
     }
 
-    private void routeTranscript(final TranscriptResult result, final ForwardTask task) {
-        if (!cfg.getTranscriptResultStream().isEnabled()) {
-            counter("transcript_sink_skipped_disabled").increment();
-            return;
-        }
+    private Mono<TranscriptResult> persistTranscriptResult(
+            final TranscriptResult result, final ForwardTask task) {
         if (result == null || result.text() == null || result.text().isBlank()) {
             counter("transcript_sink_skipped_empty").increment();
-            return;
+            return Mono.justOrEmpty(result);
         }
-        try {
-            transcriptSinkScheduler.schedule(() -> emitTranscriptResult(result, task));
-        } catch (final RuntimeException ex) {
-            counter("transcript_sink_error").increment();
-            log.warn("ALERT direct-STT transcript result sink scheduling failed err={} {}",
-                    ex.getClass().getSimpleName(), kv(task));
+        if (!cfg.getTranscriptResultStream().isEnabled()) {
+            return Mono.error(new TranscriptResultDeliveryException(
+                    new IllegalStateException("direct-STT transcript result stream is disabled")));
         }
-    }
-
-    private void emitTranscriptResult(final TranscriptResult result, final ForwardTask task) {
-        try {
-            transcriptResultSink.emit(result, transcriptContext(task));
-            counter("transcript_sink_success").increment();
-            log.info("Direct-STT transcript result routed {} textLen={} sttLang={} model={}",
-                    kv(task), result.textLength(), result.language(), result.model());
-        } catch (final RuntimeException ex) {
-            counter("transcript_sink_error").increment();
-            log.warn("ALERT direct-STT transcript result sink failed err={} {}",
-                    ex.getClass().getSimpleName(), kv(task));
-        }
+        final Duration attemptTimeout = Duration.ofMillis(
+                cfg.getTranscriptResultStream().getDeliveryAttemptTimeoutMs());
+        final Duration totalTimeout = Duration.ofMillis(
+                cfg.getTranscriptResultStream().getDeliveryTotalTimeoutMs());
+        return Mono.defer(() -> Mono
+                        .fromRunnable(() -> transcriptResultSink.emit(result, transcriptContext(task)))
+                        .subscribeOn(transcriptSinkScheduler)
+                        .timeout(attemptTimeout))
+                // XADD can be retried at-least-once: the downstream source-window identity
+                // makes an acknowledgement-loss duplicate idempotent, while a drop is not.
+                .retryWhen(Retry.backoff(5, Duration.ofMillis(100))
+                        .maxBackoff(Duration.ofSeconds(2))
+                        .jitter(0.2d)
+                        .doBeforeRetry(signal -> counter("transcript_sink_retry").increment()))
+                // The outer deadline also bounds retry backoff and guarantees that admission
+                // permits/audio are released even if a blocking Redis command ignores cancel.
+                .timeout(totalTimeout)
+                .doOnSuccess(ignored -> {
+                    counter("transcript_sink_success").increment();
+                    log.info("Direct-STT transcript result routed {} textLen={} sttLang={} model={}",
+                            kv(task), result.textLength(), result.language(), result.model());
+                })
+                .onErrorMap(error -> {
+                    counter("transcript_sink_error").increment();
+                    log.warn("ALERT direct-STT transcript result delivery exhausted err={} {}",
+                            error.getClass().getSimpleName(), kv(task));
+                    return new TranscriptResultDeliveryException(error);
+                })
+                .thenReturn(result);
     }
 
     private static DirectSttTranscriptResultContext transcriptContext(final ForwardTask task) {
@@ -360,8 +659,15 @@ public class DirectSttForwardingDispatcher
                 task.sessionId(),
                 task.tenantId(),
                 task.userId(),
-                task.chunkSeq(),
+                task.lastChunkSeq(),
                 task.chunkStartedAtMs(),
+                task.windowSeq(),
+                task.firstChunkSeq(),
+                task.lastChunkSeq(),
+                task.chunkStartedAtMs(),
+                task.chunkStartedAtMs() + task.audioDurationMs(),
+                task.audioDurationMs(),
+                task.flushReason(),
                 task.meetingId(),
                 task.deviceId(),
                 task.language(),
@@ -370,13 +676,19 @@ public class DirectSttForwardingDispatcher
                 task.channels(),
                 task.correlationId(),
                 task.sha256(),
-                task.length());
+                task.length(),
+                DirectSttTranscriptResultContext.Transport.REST,
+                task.epoch());
     }
 
     private void releaseOnce(final AtomicBoolean released) {
         if (released.compareAndSet(false, true)) {
             inFlight.release();
         }
+    }
+
+    private static void clearAudio(final ForwardTask task) {
+        java.util.Arrays.fill(task.audio(), (byte) 0);
     }
 
     /** Absolute-read copy — leaves the source buffer's position/limit untouched. */
@@ -413,6 +725,7 @@ public class DirectSttForwardingDispatcher
 
     private static String kv(final ChunkDispatchCommand cmd) {
         return "sessionId=" + cmd.sessionId()
+                + " provider=" + safeProviderLabel(cmd.sttProvider())
                 + " chunkSeq=" + cmd.chunkSeq()
                 + " correlationId=" + nullSafe(cmd.correlationId())
                 + " sha256=" + shaPrefix(cmd.payload().sha256())
@@ -421,7 +734,11 @@ public class DirectSttForwardingDispatcher
 
     private static String kv(final ForwardTask task) {
         return "sessionId=" + task.sessionId()
-                + " chunkSeq=" + task.chunkSeq()
+                + " provider=" + safeProviderLabel(task.sttProvider())
+                + " windowSeq=" + task.windowSeq()
+                + " chunkRange=" + task.firstChunkSeq() + "-" + task.lastChunkSeq()
+                + " durationMs=" + task.audioDurationMs()
+                + " flushReason=" + task.flushReason()
                 + " correlationId=" + nullSafe(task.correlationId())
                 + " sha256=" + shaPrefix(task.sha256())
                 + " length=" + task.length();
@@ -439,16 +756,12 @@ public class DirectSttForwardingDispatcher
         return value == null ? "" : value;
     }
 
-    private static String audioFilename(final AudioFormat audioFormat) {
-        return switch (audioFormat) {
-            case WAV -> "chunk.wav";
-            case WEBM_OPUS -> "chunk.webm";
-            case PCM16 -> "chunk.pcm";
-            case MP3 -> "chunk.mp3";
-            case M4A -> "chunk.m4a";
-            case OGG -> "chunk.ogg";
-            case FLAC -> "chunk.flac";
-        };
+    private static String safeProviderLabel(final String provider) {
+        if (provider == null) {
+            return "missing";
+        }
+        final String normalized = provider.trim().toLowerCase(java.util.Locale.ROOT);
+        return normalized.matches("[a-z0-9_-]{1,32}") ? normalized : "invalid";
     }
 
     /**
@@ -457,39 +770,38 @@ public class DirectSttForwardingDispatcher
      */
     record ForwardTask(
             byte[] audio,
+            /** Sequence space this task's windowSeq belongs to; 0 when unknown. */
+            long epoch,
             String sessionId,
             Long tenantId,
             Long userId,
-            long chunkSeq,
+            long windowSeq,
+            long firstChunkSeq,
+            long lastChunkSeq,
             long chunkStartedAtMs,
+            int audioDurationMs,
+            String flushReason,
             String meetingId,
             String deviceId,
             String language,
+            String sttProvider,
             String audioFormat,
             int sampleRateHz,
             int channels,
             String correlationId,
             String sha256,
-            int length) {
+            int length,
+            /**
+             * The audio bound's refund for the frames THIS task holds. Single-shot, so
+             * every terminal path can call it: success, error, timeout, cancel, saturation
+             * drop, a rejected schedule and shutdown all do, and they overlap in practice.
+             */
+            DirectSttAudioAccountant.Refund refund) {
     }
 
-    /**
-     * {@link org.springframework.core.io.ByteArrayResource} with a filename so the multipart
-     * {@code audio} part is sent as a file part (Content-Disposition filename), matching the
-     * live-stt {@code /transcribe} multipart contract.
-     */
-    private static final class NamedByteArrayResource
-            extends org.springframework.core.io.ByteArrayResource {
-        private final String filename;
-
-        NamedByteArrayResource(final byte[] bytes, final String filename) {
-            super(bytes);
-            this.filename = filename;
-        }
-
-        @Override
-        public String getFilename() {
-            return filename;
+    private static final class TranscriptResultDeliveryException extends RuntimeException {
+        private TranscriptResultDeliveryException(final Throwable cause) {
+            super("direct-STT transcript result delivery failed", cause);
         }
     }
 }

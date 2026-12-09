@@ -1,5 +1,6 @@
 package com.example.endpointadmin.remoteaccess.bridge.orchestrator;
 
+import com.example.endpointadmin.remoteaccess.DuressResponsePolicy.DuressSignal;
 import com.example.endpointadmin.remoteaccess.RemoteSessionCapability;
 import com.example.endpointadmin.remoteaccess.bridge.RemoteBridgeAuditSink;
 import com.example.endpointadmin.remoteaccess.bridge.RemoteBridgeBroker;
@@ -14,6 +15,11 @@ import com.example.endpointadmin.remoteaccess.bridge.contract.RemoteBridgeMessag
 import com.example.endpointadmin.remoteaccess.bridge.contract.RemoteBridgeMessages.OperationDispatch;
 import com.example.endpointadmin.remoteaccess.bridge.contract.RemoteBridgeMessages.OperationRequest;
 import com.example.endpointadmin.remoteaccess.bridge.contract.RemoteBridgeMessages.SessionRequest;
+import com.example.endpointadmin.remoteaccess.bridge.contract.RemoteBridgeMessages.SessionPolicyEnvelope;
+import com.example.endpointadmin.remoteaccess.policy.RemoteViewPolicyException;
+import com.example.endpointadmin.remoteaccess.policy.RemoteViewPolicyReason;
+import com.example.endpointadmin.remoteaccess.policy.RemoteViewSessionPolicyResolver;
+import com.example.endpointadmin.remoteaccess.policy.SignedRemoteViewSessionPolicy;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSessionStore.OpenResult;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSessionStore.Opened;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSessionStore.Refused;
@@ -81,6 +87,7 @@ public final class RemoteBridgeOperatorService {
     private final TpmDeviceKeySessionEvidenceStore deviceKeyEvidenceStore;
     private final boolean deviceKeySessionEnabled;
     private final long deviceKeyChallengeTtlMillis;
+    private final SessionDuressSignalStore duressSignalStore;
     // Faz 22.6 #1580 (Codex 019f078a + 019f0e78) — the VIEW_ONLY session lifecycle seam: authorize a stream on a
     // delivered VIEW_ONLY permit, and TERMINATE (revoke authorization + close viewers) on every operator-driven
     // terminal. Optional (null = this bridge does not run the #1580 view-only data plane) so existing wiring/tests
@@ -88,6 +95,9 @@ public final class RemoteBridgeOperatorService {
     // out). Set post-construction by the server config — this service mints no authority of its own.
     private volatile ViewOnlySessionLifecycle viewOnlyLifecycle;
     private volatile long viewOnlyStreamAuthorizationTtlMillis;
+    // Faz 23 #838. Null means policy mode is disabled and the legacy path is
+    // unchanged. Non-null means the signed envelope is mandatory.
+    private volatile RemoteViewSessionPolicyResolver sessionPolicyResolver;
 
     /** Back-compat: no device-key session attestation issuance (the prior behaviour). */
     public RemoteBridgeOperatorService(RemoteBridgeSessionStore store, TrustEvidenceAssembler assembler,
@@ -111,6 +121,18 @@ public final class RemoteBridgeOperatorService {
                                        DeviceKeyChallengeStore deviceKeyChallengeStore,
                                        TpmDeviceKeySessionEvidenceStore deviceKeyEvidenceStore,
                                        boolean deviceKeySessionEnabled, long deviceKeyChallengeTtlMillis) {
+        this(store, assembler, broker, registry, auditSink, clock, consentPromptTtlMillis, null,
+                deviceKeyChallengeStore, deviceKeyEvidenceStore, deviceKeySessionEnabled, deviceKeyChallengeTtlMillis);
+    }
+
+    public RemoteBridgeOperatorService(RemoteBridgeSessionStore store, TrustEvidenceAssembler assembler,
+                                       RemoteBridgeBroker broker, ControlStreamRegistry registry,
+                                       RemoteBridgeAuditSink auditSink, LongSupplier clock,
+                                       long consentPromptTtlMillis,
+                                       SessionDuressSignalStore duressSignalStore,
+                                       DeviceKeyChallengeStore deviceKeyChallengeStore,
+                                       TpmDeviceKeySessionEvidenceStore deviceKeyEvidenceStore,
+                                       boolean deviceKeySessionEnabled, long deviceKeyChallengeTtlMillis) {
         this.store = Objects.requireNonNull(store, "store");
         this.assembler = Objects.requireNonNull(assembler, "assembler");
         this.broker = Objects.requireNonNull(broker, "broker");
@@ -124,6 +146,7 @@ public final class RemoteBridgeOperatorService {
         this.deviceKeySessionEnabled = deviceKeySessionEnabled;
         this.deviceKeyChallengeStore = deviceKeyChallengeStore;
         this.deviceKeyEvidenceStore = deviceKeyEvidenceStore;
+        this.duressSignalStore = duressSignalStore;
         if (deviceKeySessionEnabled) {
             if (deviceKeyChallengeStore == null) {
                 throw new IllegalArgumentException(
@@ -151,6 +174,16 @@ public final class RemoteBridgeOperatorService {
         }
     }
 
+    private void evictDuressSignal(String sessionId) {
+        if (duressSignalStore != null) {
+            duressSignalStore.evict(sessionId);
+        }
+    }
+
+    public void configureSessionPolicyResolver(RemoteViewSessionPolicyResolver resolver) {
+        this.sessionPolicyResolver = Objects.requireNonNull(resolver, "resolver");
+    }
+
     /** The outcome of opening an attended session: the session id, whether the consent prompt reached the agent. */
     public record SessionOpenOutcome(String sessionId, boolean consentPromptSent, String rejectReason) {
         public boolean opened() {
@@ -167,17 +200,36 @@ public final class RemoteBridgeOperatorService {
     }
 
     /** Explicit operator close outcome. A failed durable close audit refuses the close and keeps the slot live. */
-    public record SessionCloseOutcome(String sessionId, boolean closed, String rejectReason) {
+    public record SessionCloseOutcome(String sessionId, boolean closed, boolean controlKillDelivered,
+                                      String rejectReason) {
         public boolean accepted() {
             return closed && rejectReason == null;
         }
 
-        static SessionCloseOutcome closed(String sessionId) {
-            return new SessionCloseOutcome(sessionId, true, null);
+        static SessionCloseOutcome closed(String sessionId, boolean controlKillDelivered) {
+            return new SessionCloseOutcome(sessionId, true, controlKillDelivered, null);
         }
 
         static SessionCloseOutcome rejected(String sessionId, String reason) {
-            return new SessionCloseOutcome(sessionId, false, reason);
+            return new SessionCloseOutcome(sessionId, false, false, reason);
+        }
+    }
+
+    /** The outcome of recording a real session-scoped duress classification. */
+    public record SessionDuressSignalOutcome(String sessionId,
+                                             boolean recorded,
+                                             boolean terminal,
+                                             String rejectReason) {
+        public boolean accepted() {
+            return recorded && rejectReason == null;
+        }
+
+        static SessionDuressSignalOutcome recorded(String sessionId, boolean terminal) {
+            return new SessionDuressSignalOutcome(sessionId, true, terminal, null);
+        }
+
+        static SessionDuressSignalOutcome rejected(String sessionId, String reason) {
+            return new SessionDuressSignalOutcome(sessionId, false, false, reason);
         }
     }
 
@@ -213,6 +265,32 @@ public final class RemoteBridgeOperatorService {
             return SessionOpenOutcome.rejected(request.sessionId(), refused.reason());
         }
         RemoteBridgeSession session = ((Opened) result).session(); // ALREADY CONSENT_PENDING (store walked it)
+        evictDuressSignal(session.sessionId()); // reused session ids must not inherit stale clean/duress signals
+        SessionPolicyEnvelope wirePolicyEnvelope = null;
+        RemoteViewSessionPolicyResolver policyResolver = this.sessionPolicyResolver;
+        if (policyResolver != null) {
+            if (!assembler.peerSupportsFeature(peer.transportPeerKey(),
+                    RemoteViewSessionPolicyResolver.AGENT_FEATURE, now)) {
+                terminateOpenedSession(session, peer);
+                return SessionOpenOutcome.rejected(session.sessionId(),
+                        RemoteViewPolicyReason.POLICY_AGENT_UNSUPPORTED.name());
+            }
+            SignedRemoteViewSessionPolicy signedPolicy;
+            try {
+                signedPolicy = policyResolver.resolveAndSign(session);
+                session.bindPolicyEnvelope(signedPolicy.envelopeDigest(), signedPolicy.keyId());
+                auditSink.record(new AuditEvent(session.sessionId(),
+                        "POLICY_ENVELOPE:" + signedPolicy.keyId(), signedPolicy.envelopeDigest(), now));
+            } catch (RemoteViewPolicyException e) {
+                terminateOpenedSession(session, peer);
+                return SessionOpenOutcome.rejected(session.sessionId(), e.reason().name());
+            } catch (RuntimeException e) {
+                terminateOpenedSession(session, peer);
+                return SessionOpenOutcome.rejected(session.sessionId(),
+                        RemoteViewPolicyReason.POLICY_AUDIT_FAILED.name());
+            }
+            wirePolicyEnvelope = new SessionPolicyEnvelope(signedPolicy.canonicalEnvelopeJson());
+        }
         // #1580 — a fresh VIEW_ONLY incarnation: record this session as the incarnation token + clear stale authz
         // for this (reused) sessionId so a legitimately reused session can authorize a screen stream again.
         beginViewOnlySession(session);
@@ -240,6 +318,7 @@ public final class RemoteBridgeOperatorService {
                 recordDeviceKeyChallengeBestEffort(session.sessionId(), "DEVICE_KEY_CHALLENGE_NOT_DELIVERED",
                         challenge.challengeId(), now);
                 evictDeviceKeySession(session.sessionId(), peer.transportPeerKey()); // clear the undelivered challenge
+                evictDuressSignal(session.sessionId());
                 session.transition(Event.KILL);
                 store.evictIfTerminal(session.sessionId());
                 terminateViewOnly(session.sessionId()); // #1580 — re-fail-close (beginViewOnlySession ran above)
@@ -250,17 +329,27 @@ public final class RemoteBridgeOperatorService {
         }
 
         ConsentPrompt prompt = new ConsentPrompt(session.sessionId(), session.operatorDisplayName(),
-                request.reason(), session.requestedCapabilities(), session.promptExpiryEpochMillis());
+                request.reason(), session.requestedCapabilities(), session.promptExpiryEpochMillis(),
+                wirePolicyEnvelope);
         boolean sent = registry.sendConsentPrompt(peer.transportPeerKey(), prompt, now);
         if (!sent) {
             // the peer dropped between the pre-guard and the send → don't leave an orphan CONSENT_PENDING session
             evictDeviceKeySession(session.sessionId(), peer.transportPeerKey()); // clear any device-key state too
+            evictDuressSignal(session.sessionId());
             session.transition(Event.KILL);
             store.evictIfTerminal(session.sessionId());
             terminateViewOnly(session.sessionId()); // #1580 — re-fail-close (beginViewOnlySession ran above)
             return SessionOpenOutcome.rejected(session.sessionId(), "consent-prompt-not-delivered");
         }
         return SessionOpenOutcome.prompted(session.sessionId());
+    }
+
+    private void terminateOpenedSession(RemoteBridgeSession session, PeerIdentity peer) {
+        evictDeviceKeySession(session.sessionId(), peer.transportPeerKey());
+        evictDuressSignal(session.sessionId());
+        session.transition(Event.KILL);
+        store.evictIfTerminal(session.sessionId());
+        terminateViewOnly(session.sessionId());
     }
 
     /**
@@ -280,13 +369,17 @@ public final class RemoteBridgeOperatorService {
         if (session == null) {
             return SessionCloseOutcome.rejected(sessionId, "unknown-session");
         }
+        boolean controlKillDelivered;
         synchronized (session) {
             if (session.isTerminal()) {
                 store.evictIfTerminal(sessionId);
                 return SessionCloseOutcome.rejected(sessionId, "session-not-live");
             }
             State state = session.state();
-            if (!state.isActive() && state != State.REVOKING) {
+            // Exactly one explicit operator close may own ACTIVE→REVOKING. Treat an already-REVOKING session as
+            // close-in-progress, not as a second closer; otherwise concurrent calls can duplicate the durable
+            // close audit and one can falsely report CONTROL_KILL_NOT_DELIVERED after the other removed the slot.
+            if (!state.isActive()) {
                 return SessionCloseOutcome.rejected(sessionId, "session-close-refused");
             }
             try {
@@ -295,14 +388,99 @@ public final class RemoteBridgeOperatorService {
             } catch (RuntimeException recordingFailure) {
                 return SessionCloseOutcome.rejected(sessionId, "recording-failed");
             }
-            if (!session.transition(Event.CLOSE).accepted()) {
+            // Publish REVOKING while still under the session monitor: no new operation can pass an ACTIVE-state
+            // gate after the durable close record. CONTROL KILL runs only AFTER releasing this monitor; otherwise
+            // the synchronous handle-close callback can form session→registry/lifecycle versus
+            // registry/lifecycle→session lock inversion with transport-loss cleanup.
+            if (!session.transition(Event.REVOKE).accepted()) {
+                return SessionCloseOutcome.rejected(sessionId, "session-close-refused");
+            }
+        }
+        // Closing only the viewer lifecycle is insufficient: the endpoint capture helper is cancelled by CONTROL
+        // KILL. A disconnected peer returns false; local terminal cleanup still proceeds because it is unreachable.
+        controlKillDelivered = registry.killPeerAwaitingOperatorAck(
+                session.transportPeerKey(), session.sessionId(), now);
+        if (!controlKillDelivered) {
+            recordCloseKillDeliveryFailureBestEffort(session.sessionId(), now);
+        }
+        synchronized (session) {
+            // A concurrent authenticated transport-loss callback may already have KILLed this session. That is a
+            // valid, stronger terminal outcome after the durable operator-close record, not a close refusal.
+            if (!session.isTerminal() && !session.transition(Event.CLOSE).accepted()) {
                 return SessionCloseOutcome.rejected(sessionId, "session-close-refused");
             }
         }
         store.evictIfTerminal(sessionId);
         evictDeviceKeySession(sessionId, session.transportPeerKey()); // F1: no stale state for a reused sessionId
+        evictDuressSignal(sessionId);
         terminateViewOnly(sessionId); // #1580 — no stale fanout grant after operator close
-        return SessionCloseOutcome.closed(sessionId);
+        return SessionCloseOutcome.closed(sessionId, controlKillDelivered);
+    }
+
+    private void recordCloseKillDeliveryFailureBestEffort(String sessionId, long now) {
+        String eventType = "SESSION_CLOSE:CONTROL_KILL_NOT_DELIVERED";
+        try {
+            auditSink.record(new AuditEvent(sessionId, eventType, auditContentHash(eventType), now));
+        } catch (RuntimeException ignored) {
+            // The authoritative close event is already durable. This diagnostic cannot reopen the session.
+        }
+    }
+
+    /**
+     * Record an authenticated, owned-session duress classification. Missing or stale classifications remain
+     * AMBIGUOUS in {@link SessionDuressSignalStore}; this method only writes explicit NONE / duress signals and
+     * never silently disables the human-safety kill.
+     */
+    public SessionDuressSignalOutcome recordDuressSignal(String sessionId, String operatorSubject,
+                                                          DuressSignal signal) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return SessionDuressSignalOutcome.rejected(sessionId, "malformed-request");
+        }
+        if (operatorSubject == null || operatorSubject.isBlank()) {
+            return SessionDuressSignalOutcome.rejected(sessionId, "malformed-operator");
+        }
+        if (signal == null || signal == DuressSignal.AMBIGUOUS) {
+            return SessionDuressSignalOutcome.rejected(sessionId, "malformed-signal");
+        }
+        if (duressSignalStore == null) {
+            return SessionDuressSignalOutcome.rejected(sessionId, "duress-source-not-configured");
+        }
+        long now = clock.getAsLong();
+        RemoteBridgeSession session = store.bySessionId(sessionId).orElse(null);
+        if (session == null) {
+            return SessionDuressSignalOutcome.rejected(sessionId, "unknown-session");
+        }
+        if (!Objects.equals(session.operatorSubject(), operatorSubject)) {
+            return SessionDuressSignalOutcome.rejected(sessionId, "not-owned");
+        }
+        if (!session.state().isActive()) {
+            return SessionDuressSignalOutcome.rejected(sessionId, "session-not-active");
+        }
+
+        boolean terminal = signal != DuressSignal.NONE;
+        String auditType = "OPERATOR_DURESS_SIGNAL:" + signal.name();
+        try {
+            auditSink.record(new AuditEvent(session.sessionId(), auditType,
+                    operatorSubjectAuditHash(operatorSubject), now));
+        } catch (RuntimeException recordingFailure) {
+            if (!terminal) {
+                return SessionDuressSignalOutcome.rejected(sessionId, "recording-failed");
+            }
+            // A positive duress signal still kills even if diagnostic recording is unavailable.
+        }
+
+        if (duressSignalStore.record(session.sessionId(), operatorSubject, signal, now).isEmpty()) {
+            return SessionDuressSignalOutcome.rejected(sessionId, "malformed-signal");
+        }
+        if (terminal) {
+            registry.killPeer(session.transportPeerKey(), session.sessionId(), "DURESS", now);
+            session.transition(Event.KILL);
+            store.evictIfTerminal(session.sessionId());
+            evictDeviceKeySession(session.sessionId(), session.transportPeerKey());
+            evictDuressSignal(session.sessionId());
+            terminateViewOnly(session.sessionId());
+        }
+        return SessionDuressSignalOutcome.recorded(sessionId, terminal);
     }
 
     private static String operatorSubjectAuditHash(String operatorSubject) {
@@ -316,9 +494,9 @@ public final class RemoteBridgeOperatorService {
     }
 
     private void recordDeviceKeyChallengeBestEffort(String sessionId, String eventType, String challengeId, long now) {
+        String auditType = eventType + ":challenge_hash=" + shortAuditHash(challengeId);
         try {
-            auditSink.record(new AuditEvent(sessionId,
-                    eventType + ":challenge_hash=" + shortAuditHash(challengeId), "", now));
+            auditSink.record(new AuditEvent(sessionId, auditType, auditContentHash(auditType), now));
         } catch (RuntimeException ignored) {
             // Diagnostic evidence must not alter the consent/session fail-closed path.
         }
@@ -351,9 +529,20 @@ public final class RemoteBridgeOperatorService {
                 + ",identity=" + evidence.deviceTrustIdentitiesConsistent()
                 + ",reason=" + safeAuditToken(evidence.deviceTrustDecisionReason(), "device-untrusted");
         try {
-            auditSink.record(new AuditEvent(session.sessionId(), eventType, "", now));
+            auditSink.record(new AuditEvent(session.sessionId(), eventType, auditContentHash(eventType), now));
         } catch (RuntimeException ignored) {
             // Diagnostic evidence must not weaken or alter the fail-closed broker verdict.
+        }
+    }
+
+    private static String auditContentHash(String eventType) {
+        try {
+            String payload = eventType == null ? "null" : eventType;
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(payload.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e);
         }
     }
 
@@ -426,7 +615,8 @@ public final class RemoteBridgeOperatorService {
         RemoteBridgeTrustEvidence evidence = assembler.assemble(session, now);
         recordDeviceTrustDecisionBestEffort(session, evidence, now);
         // nextSeq() consumed ONLY here, at the broker boundary, after the session is found (Codex S2)
-        BrokerOutcome outcome = broker.handle(request, evidence, session.state(), session.nextSeq(), now);
+        BrokerOutcome outcome = broker.handle(request, evidence, session.state(), session.nextSeq(), now,
+                session.policyEnvelopeDigest());
 
         return switch (outcome.kind()) {
             case PERMIT -> {
@@ -464,6 +654,7 @@ public final class RemoteBridgeOperatorService {
                 session.transition(Event.KILL);
                 store.evictIfTerminal(request.sessionId());
                 evictDeviceKeySession(request.sessionId(), session.transportPeerKey()); // F1 cleanup
+                evictDuressSignal(request.sessionId());
                 terminateViewOnly(request.sessionId()); // #1580 — no stale fanout grant after kill
                 yield OperatorOutcome.handled(outcome, false);
             }
@@ -473,6 +664,7 @@ public final class RemoteBridgeOperatorService {
                 session.transition(Event.CLOSE);
                 store.evictIfTerminal(request.sessionId());
                 evictDeviceKeySession(request.sessionId(), session.transportPeerKey()); // F1 cleanup
+                evictDuressSignal(request.sessionId());
                 terminateViewOnly(request.sessionId()); // #1580 — no stale fanout grant after deny
                 yield OperatorOutcome.handled(outcome, false);
             }

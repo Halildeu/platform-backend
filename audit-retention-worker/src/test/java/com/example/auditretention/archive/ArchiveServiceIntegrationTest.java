@@ -51,8 +51,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @Testcontainers
 class ArchiveServiceIntegrationTest {
 
-    private static final DockerImageName MINIO_IMAGE =
-            DockerImageName.parse("minio/minio:RELEASE.2025-09-07T16-13-09Z");
+    // MinIO community images are no longer served (quay.io 401, Docker Hub repo
+    // removed, dl.min.io 410). CI builds the same release from pinned source
+    // (.github/test-images/minio/Dockerfile) and loads it under this local tag;
+    // override with -Daudit.retention.test.minio-image=<image> to use another.
+    private static final DockerImageName MINIO_IMAGE = DockerImageName.parse(
+            System.getProperty("audit.retention.test.minio-image",
+                    "platform-ci/minio:RELEASE.2025-09-07T16-13-09Z-src07c3a42"));
     private static final String MINIO_USER = "minioadmin";
     private static final String MINIO_PASS = "minioadmin";
 

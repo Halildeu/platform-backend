@@ -104,13 +104,14 @@ public class RelationshipDiscoveryService {
     }
 
     /**
-     * Converts single-column authoritative FKs into compatibility
-     * {@link Relationship}s ({@code source="fk_constraint"},
-     * {@code confidence=1.0}). Skipped (kept in the {@code ForeignKeyInfo}
-     * inventory only):
+     * Converts authoritative FKs into compatibility {@link Relationship}s
+     * ({@code confidence=1.0}; {@code source="fk_constraint"}, or
+     * {@code "fk_constraint_composite"} for a multi-column key, whose
+     * representative pair is the last one — the referenced side's own key —
+     * and whose {@code fromColumns}/{@code toColumns} carry every pair for the
+     * JOIN builders; gitops#3631).
+     * Skipped (kept in the inventory only):
      * <ul>
-     *   <li>composite FKs — the dedup key ({@code fromTable|fromColumn|
-     *       toTable}) cannot represent a multi-column join;</li>
      *   <li>FKs whose {@code fromTable} or {@code toTable} is not in this
      *       snapshot's {@code tables} (Codex 019e2d7d REVISE) — a
      *       cross-schema FK target would otherwise inject a node outside
@@ -125,16 +126,25 @@ public class RelationshipDiscoveryService {
             return rels;
         }
         for (ForeignKeyInfo fk : foreignKeys) {
-            if (fk.isComposite() || fk.fromColumns().isEmpty() || fk.toColumns().isEmpty()) {
+            if (fk.fromColumns().isEmpty() || fk.toColumns().isEmpty()
+                    || fk.fromColumns().size() != fk.toColumns().size()) {
                 continue;
             }
             if (!tableNames.contains(fk.fromTable()) || !tableNames.contains(fk.toTable())) {
                 continue;
             }
+            // gitops#3631 slice 2: a composite key used to yield no edge at all, so a join that
+            // the dictionary states (IFS: company + own key) was invisible to the graph, the
+            // path finder and the report builder. The edge's representative pair is the LAST
+            // one — the referenced LU's own key, the pair that distinguishes the target — and
+            // the edge carries every pair, so SQL joins on all of them (Codex 01a08afc P1: the
+            // last pair alone matched rows of every parent sharing that value).
+            int last = fk.fromColumns().size() - 1;
             rels.add(new Relationship(
-                fk.fromTable(), fk.fromColumns().get(0),
-                fk.toTable(), fk.toColumns().get(0),
-                1.0, "fk_constraint"));
+                fk.fromTable(), fk.fromColumns().get(last),
+                fk.toTable(), fk.toColumns().get(last),
+                1.0, fk.isComposite() ? "fk_constraint_composite" : "fk_constraint", false,
+                fk.fromColumns(), fk.toColumns()));
         }
         log.info("Authoritative FK compat: {} single-column in-snapshot relationships", rels.size());
         return rels;
@@ -193,16 +203,29 @@ public class RelationshipDiscoveryService {
 
         for (var entry : viewDefs.entrySet()) {
             if (entry.getValue() == null) continue;
-            Matcher m = JOIN_PATTERN.matcher(entry.getValue());
+            // One upper-casing and one alias scan per view, not one per JOIN
+            // match. The previous shape re-upper-cased the whole definition and
+            // scanned it once per known table for every match: on the IFS ERP
+            // dictionary (10,886 objects, 18MB of view text) that is billions of
+            // character comparisons and pinned the pod's CPU limit until the
+            // liveness probe killed it (measured live, exit 143).
+            // Locale.ROOT, deliberately: on a Turkish-locale JVM the default
+            // toUpperCase() turns 'i' into U+0130 (dotted capital I), which is
+            // outside [A-Z] and \w, so every identifier containing an 'i' stops
+            // matching and this parser silently finds nothing. Caught by running
+            // the tests on a tr_TR machine.
+            String upper = entry.getValue().toUpperCase(Locale.ROOT);
+            Map<String, String> aliases = aliasMapFor(upper, tableNames);
+            Matcher m = JOIN_PATTERN.matcher(upper);
             while (m.find()) {
-                String t1 = m.group(1).toUpperCase();
-                String c1 = m.group(2).toUpperCase();
-                String t2 = m.group(3).toUpperCase();
-                String c2 = m.group(4).toUpperCase();
+                String t1 = m.group(1);
+                String c1 = m.group(2);
+                String t2 = m.group(3);
+                String c2 = m.group(4);
 
                 // Resolve to actual table names
-                String resolved1 = resolveAlias(t1, entry.getValue(), tableNames);
-                String resolved2 = resolveAlias(t2, entry.getValue(), tableNames);
+                String resolved1 = resolveAlias(t1, aliases, tableNames);
+                String resolved2 = resolveAlias(t2, aliases, tableNames);
                 if (resolved1 == null || resolved2 == null || resolved1.equals(resolved2)) continue;
 
                 String key = resolved1 + "." + c1 + "=" + resolved2 + "." + c2;
@@ -216,22 +239,76 @@ public class RelationshipDiscoveryService {
         return rels;
     }
 
-    private String resolveAlias(String alias, String sql, Set<String> tableNames) {
-        if (tableNames.contains(alias)) return alias;
-        String upper = sql.toUpperCase();
-        for (String tbl : tableNames) {
-            if (upper.contains(tbl + " " + alias) || upper.contains(tbl + " AS " + alias)) {
-                return tbl;
+    /**
+     * {@code <table> <alias>} and {@code <table> AS <alias>} pairs in one pass.
+     * The alias is captured inside a lookahead so consecutive pairs may share a
+     * word ({@code FROM A a JOIN B b}: the match for {@code A a} must not consume
+     * {@code a} before {@code JOIN B b} is considered). Word boundaries also
+     * close a hole the substring search had: {@code PREFIX_X co} used to resolve
+     * alias {@code co} to table {@code X}.
+     */
+    private static final Pattern ALIAS_DEF_PATTERN = Pattern.compile(
+        "\\b([A-Z0-9_$#]+)\\s+(?:AS\\s+)?(?=([A-Z0-9_$#]+)\\b)");
+
+    private static Map<String, String> aliasMapFor(String upperSql, Set<String> tableNames) {
+        Map<String, String> aliases = new HashMap<>();
+        Matcher m = ALIAS_DEF_PATTERN.matcher(upperSql);
+        while (m.find()) {
+            if (tableNames.contains(m.group(1))) {
+                aliases.putIfAbsent(m.group(2), m.group(1));
             }
         }
-        return null;
+        return aliases;
+    }
+
+    private static String resolveAlias(String alias, Map<String, String> aliases, Set<String> tableNames) {
+        if (tableNames.contains(alias)) return alias;
+        return aliases.get(alias);
     }
 
     private List<Relationship> deduplicateAndScore(List<Relationship> all) {
+        // A single-column edge groups on (from table, from column, to table) as it always
+        // did. A composite edge is its own group, identified by every column pair: two keys
+        // that share a representative column but reference different target columns are two
+        // joins, not two sightings of one (Codex 01a08afc iter-2 #3). A HEURISTIC single-column
+        // edge whose exact (source column, target column) pair is one of a composite key's
+        // pairs on the same tables is folded into that key — it is the same join seen by a
+        // heuristic — rather than kept as a second, narrower edge. A declared or synthetic
+        // key never folds: CHILD.REF_ID → PARENT.GLOBAL_ID is a different join from
+        // CHILD.(COMPANY, REF_ID) → PARENT.(COMPANY, ID) (iter-3 #2).
         Map<String, List<Relationship>> grouped = new LinkedHashMap<>();
+        Map<String, Set<String>> compositesByPair = new HashMap<>();
         for (Relationship rel : all) {
-            String key = rel.fromTable() + "|" + rel.fromColumn() + "|" + rel.toTable();
+            String key = rel.isComposite()
+                ? rel.fromTable() + "|" + rel.fromColumns() + "|" + rel.toTable() + "|" + rel.toColumns()
+                : rel.fromTable() + "|" + rel.fromColumn() + "|" + rel.toTable();
             grouped.computeIfAbsent(key, k -> new ArrayList<>()).add(rel);
+            if (rel.isComposite()) {
+                for (int i = 0; i < rel.fromColumns().size(); i++) {
+                    compositesByPair.computeIfAbsent(
+                        rel.fromTable() + "|" + rel.fromColumns().get(i) + "|" + rel.toTable() + "|" + rel.toColumns().get(i),
+                        k -> new TreeSet<>()).add(key);
+                }
+            }
+        }
+        for (String key : new ArrayList<>(grouped.keySet())) {
+            List<Relationship> group = grouped.get(key);
+            if (group == null || group.getFirst().isComposite()) continue;
+            if (group.stream().anyMatch(r -> r.source().startsWith("fk_constraint"))) continue;
+            Set<String> coveringKeys = new TreeSet<>();
+            for (Relationship r : group) {
+                Set<String> covering = compositesByPair.get(r.fromTable() + "|" + r.fromColumn() + "|" + r.toTable() + "|" + r.toColumn());
+                if (covering != null) coveringKeys.addAll(covering);
+            }
+            if (coveringKeys.size() == 1) {
+                grouped.get(coveringKeys.iterator().next()).addAll(grouped.remove(key));
+            } else if (coveringKeys.size() > 1) {
+                // The pair belongs to several composite keys: the heuristic is not extra
+                // evidence for any one of them (which one it would credit depended on input
+                // order — Codex 01a08afc iter-4), and a narrower single-column edge would be a
+                // misleading JOIN. The composite keys already carry the join; drop the sighting.
+                grouped.remove(key);
+            }
         }
 
         List<Relationship> deduped = new ArrayList<>();
@@ -251,9 +328,12 @@ public class RelationshipDiscoveryService {
             boolean multi = sources.size() > 1;
             if (multi) conf = Math.min(1.0, conf + 0.05 * (sources.size() - 1));
 
+            // The winner's column pairs travel with it: a composite key edge grouped with a
+            // single-column heuristic on the same representative pair must keep its full key.
             deduped.add(new Relationship(
                 best.fromTable(), best.fromColumn(), best.toTable(), best.toColumn(),
-                conf, multi ? String.join("+", sources) : best.source(), multi
+                conf, multi ? String.join("+", sources) : best.source(), multi,
+                best.fromColumns(), best.toColumns()
             ));
         }
 

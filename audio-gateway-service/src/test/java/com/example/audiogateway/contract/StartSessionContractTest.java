@@ -18,10 +18,14 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.reactive.AutoConfigureWebTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpHeaders;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import reactor.core.publisher.Mono;
+import com.example.audiogateway.service.AudioSessionRegistry;
+import java.util.List;
+import java.util.UUID;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -46,7 +50,8 @@ import static org.springframework.security.test.web.reactive.server.SecurityMock
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @AutoConfigureWebTestClient
 @TestPropertySource(properties = {
-        "spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:9999/realms/test"
+        "spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:9999/realms/test",
+        "audio.gateway.direct-stt.selectable-providers=internal,speechmatics"
 })
 class StartSessionContractTest {
 
@@ -57,6 +62,9 @@ class StartSessionContractTest {
 
     @Autowired
     private WebTestClient client;
+
+    @Autowired
+    private AudioSessionRegistry registry;
 
     @MockitoBean
     private MeetingAccessValidator meetingAccessValidator;
@@ -80,6 +88,24 @@ class StartSessionContractTest {
     void noAuth_returns401() {
         client.post()
                 .uri(SESSIONS_PATH)
+                .header(IDEMP_HEADER, VALID_IDEMP)
+                .bodyValue(validRequest())
+                .exchange()
+                .expectStatus().isUnauthorized();
+    }
+
+    @Test
+    void malformedBearerToken_returns401() {
+        // #431 (Codex reopen): distinct from noAuth_returns401 (no header at all) and
+        // jwtMissingCompanyIdClaim_returns403 (a validly-signed mock JWT missing a
+        // claim). This sends a real Authorization header through the actual
+        // NimbusReactiveJwtDecoder — mockJwt() bypasses decoding entirely, so it
+        // cannot exercise this path. An opaque, non-JWT-shaped bearer value fails
+        // JOSE compact-serialization parsing before any issuer/signature check, so
+        // it stays fully offline (no network call to the fake issuer-uri).
+        client.post()
+                .uri(SESSIONS_PATH)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer not-a-real-jwt-token")
                 .header(IDEMP_HEADER, VALID_IDEMP)
                 .bodyValue(validRequest())
                 .exchange()
@@ -206,8 +232,92 @@ class StartSessionContractTest {
                     assertThat(resp.chunkUploadUrl()).contains("/api/v1/audio-gateway/sessions/")
                             .endsWith("/chunks");
                     assertThat(resp.sessionStartMs()).isPositive();
+                    assertThat(resp.sttProvider()).isEqualTo("internal");
+                    assertThat(resp.transcriptionMode()).isEqualTo("balanced");
                 });
         verify(meetingAccessValidator).validate(eq(VALID_MEETING_ID), any(), any());
+    }
+
+    @Test
+    void explicitSpeechmaticsSelection_isStoredAndReadBack() {
+        final StartSessionRequest request = new StartSessionRequest(
+                VALID_MEETING_ID, "device-1", "tr", AudioFormat.WAV, 16000, 1,
+                "speechmatics");
+
+        withClaims()
+                .post().uri(SESSIONS_PATH)
+                .header(IDEMP_HEADER, VALID_IDEMP + "-speechmatics")
+                .bodyValue(request)
+                .exchange()
+                .expectStatus().isCreated()
+                .expectBody(StartSessionResponse.class)
+                .value(resp -> assertThat(resp.sttProvider()).isEqualTo("speechmatics"));
+    }
+
+    @Test
+    void explicitRealtimeMode_isStoredAndReadBack() {
+        final StartSessionRequest request = new StartSessionRequest(
+                VALID_MEETING_ID, "device-1", "tr", AudioFormat.PCM16, 16000, 1,
+                "speechmatics", "realtime");
+
+        withClaims()
+                .post().uri(SESSIONS_PATH)
+                .header(IDEMP_HEADER, VALID_IDEMP + "-realtime")
+                .bodyValue(request)
+                .exchange()
+                .expectStatus().isCreated()
+                .expectBody(StartSessionResponse.class)
+                .value(resp -> {
+                    assertThat(resp.sttProvider()).isEqualTo("speechmatics");
+                    assertThat(resp.transcriptionMode()).isEqualTo("realtime");
+                });
+    }
+
+    @Test
+    void invalidTranscriptionMode_returns400WithoutMeetingLookup() {
+        withClaims()
+                .post().uri(SESSIONS_PATH)
+                .header(IDEMP_HEADER, VALID_IDEMP + "-invalid-mode")
+                .header("Content-Type", "application/json")
+                .bodyValue("""
+                        {
+                          "meetingId": "22222222-2222-4222-8222-222222222222",
+                          "deviceId": "device-1",
+                          "language": "tr",
+                          "audioFormat": "PCM16",
+                          "sampleRateHz": 16000,
+                          "channels": 1,
+                          "sttProvider": "speechmatics",
+                          "transcriptionMode": "slow"
+                        }
+                        """)
+                .exchange()
+                .expectStatus().isBadRequest()
+                .expectBody(ErrorResponse.class)
+                .value(err -> assertThat(err.code()).isEqualTo(ErrorResponse.CODE_VALIDATION));
+    }
+
+    @Test
+    void invalidProvider_returns400WithoutMeetingLookup() {
+        withClaims()
+                .post().uri(SESSIONS_PATH)
+                .header(IDEMP_HEADER, VALID_IDEMP + "-invalid-provider")
+                .header("Content-Type", "application/json")
+                .bodyValue("""
+                        {
+                          "meetingId": "22222222-2222-4222-8222-222222222222",
+                          "deviceId": "device-1",
+                          "language": "tr",
+                          "audioFormat": "WAV",
+                          "sampleRateHz": 16000,
+                          "channels": 1,
+                          "sttProvider": "unknown"
+                        }
+                        """)
+                .exchange()
+                .expectStatus().isBadRequest()
+                .expectBody(ErrorResponse.class)
+                .value(err -> assertThat(err.code()).isEqualTo(ErrorResponse.CODE_VALIDATION));
     }
 
     @Test
@@ -312,6 +422,32 @@ class StartSessionContractTest {
                 .expectStatus().isEqualTo(409)
                 .expectBody(ErrorResponse.class)
                 .value(err -> assertThat(err.code()).isEqualTo(ErrorResponse.CODE_IDEMPOTENCY_CONFLICT));
+    }
+
+    @Test
+    void idempotencyConflict_sameValueDifferentTranscriptionMode_returns409() {
+        final String idemp = VALID_IDEMP + "-mode-conflict";
+        final StartSessionRequest balanced = new StartSessionRequest(
+                VALID_MEETING_ID, "device-1", "tr", AudioFormat.PCM16, 16000, 1,
+                "speechmatics", "balanced");
+        final StartSessionRequest realtime = new StartSessionRequest(
+                VALID_MEETING_ID, "device-1", "tr", AudioFormat.PCM16, 16000, 1,
+                "speechmatics", "realtime");
+
+        withClaims().post().uri(SESSIONS_PATH)
+                .header(IDEMP_HEADER, idemp)
+                .bodyValue(balanced)
+                .exchange()
+                .expectStatus().isCreated();
+
+        withClaims().post().uri(SESSIONS_PATH)
+                .header(IDEMP_HEADER, idemp)
+                .bodyValue(realtime)
+                .exchange()
+                .expectStatus().isEqualTo(409)
+                .expectBody(ErrorResponse.class)
+                .value(err -> assertThat(err.code())
+                        .isEqualTo(ErrorResponse.CODE_IDEMPOTENCY_CONFLICT));
     }
 
     /**
@@ -457,5 +593,34 @@ class StartSessionContractTest {
                 .bodyValue(validRequest())
                 .exchange()
                 .expectHeader().valueEquals("X-Correlation-Id", corrId);
+    }
+
+    @Test
+    void meetingSpeechContextTerms_mergeAheadOfClientTerms_onSessionCreate() {
+        // platform-backend#1024 slice 2: the consent-bound vocabulary on the canonical
+        // meeting contract leads; the recorder's own terms follow; duplicates collapse.
+        when(meetingAccessValidator.validate(any(), any(), any()))
+                .thenReturn(Mono.just(Decision.granted(
+                        UUID.fromString("33333333-3333-4333-8333-333333333333"),
+                        UUID.fromString("44444444-4444-4444-8444-444444444444"),
+                        List.of("Acme Holding", "OpenFGA"))));
+        StartSessionRequest req = new StartSessionRequest(
+                VALID_MEETING_ID, "device-1", "tr", AudioFormat.WAV, 16000, 1,
+                null, null, List.of("Zanzibar", "OpenFGA"));
+
+        StartSessionResponse body = withClaims().post()
+                .uri(SESSIONS_PATH)
+                .header(IDEMP_HEADER, "fixture-1024-slice2-merge-1")
+                .bodyValue(req)
+                .exchange()
+                .expectStatus().isCreated()
+                .expectBody(StartSessionResponse.class)
+                .returnResult()
+                .getResponseBody();
+
+        assertThat(body).isNotNull();
+        assertThat(registry.get(body.sessionId()))
+                .hasValueSatisfying(record -> assertThat(record.contextTerms())
+                        .containsExactly("Acme Holding", "OpenFGA", "Zanzibar"));
     }
 }

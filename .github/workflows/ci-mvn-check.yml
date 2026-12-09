@@ -61,12 +61,15 @@ jobs:
       - name: Install common-auth to local Maven repo (schema-service dependency)
         run: ./mvnw -q -DskipTests -pl common-auth -am install
 
-      - name: Build schema-service (standalone)
+      # Both steps used to pass -DskipTests, so schema-service's tests compiled
+      # in CI but never ran — 202 of them, silently, for as long as this job has
+      # existed. `verify` runs them now; a green check here means the suite
+      # actually passed rather than merely building.
+      - name: Build and test schema-service (standalone)
         run: |
           test -f schema-service/pom.xml || (echo "schema-service/pom.xml missing!" && exit 1)
           cd schema-service
-          ../mvnw -q -DskipTests test-compile
-          ../mvnw -q -DskipTests verify
+          ../mvnw -q -B verify
 
   notification-orchestrator-test:
     name: notification-orchestrator Testcontainers PG test (Faz 23.1 Foundation)
@@ -133,6 +136,76 @@ jobs:
       - name: Run endpoint-admin-service tests
         run: ./mvnw -pl endpoint-admin-service test
 
+  common-meeting-events-test:
+    name: common-meeting-events contract test (Faz 24 #802 shared meeting-event contract)
+    runs-on: ubuntu-latest
+    needs: [full-reactor-build]
+    timeout-minutes: 10
+
+    # Faz 24 #802 slice 1 — full-reactor-build runs `verify -DskipTests`, so the shared
+    # contract's own surface would never execute there. Without this lane the module's
+    # tests would exist but never run, which for a wire contract is worse than having
+    # none: the golden fixtures are the ONLY thing standing between a refactor and a
+    # silent break of every pinned consumer. This lane runs, on every PR / main push:
+    #   - the frozen meeting.event.v1 golden bytes + event keys (field order and the
+    #     explicit "orgId":null are the contract, not incidental formatting);
+    #   - unknown-event-type + conditional required-field validation;
+    #   - tenant/org isolation + payload redaction fixtures;
+    #   - the poller/outbox conformance kit against its reference store.
+    # The enforcer's banned-dependency rule (no Spring/JPA/transport in the contract's
+    # dependency graph) binds at `validate`, so it runs here too: re-coupling the
+    # contract to a framework, an ORM or a broker fails this lane rather than review.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'maven'
+
+      # No pre-install: the contract module depends on no reactor sibling — that is
+      # exactly the boundary #802 asks for, and this lane's dependency-free run is a
+      # standing demonstration of it.
+      - name: Run common-meeting-events tests
+        run: ./mvnw -pl common-meeting-events test
+
+  keycloak-sms-otp-authenticator-test:
+    name: keycloak-sms-otp-authenticator unit + WireMock contract test (Faz 22 Sec gitops#3212)
+    runs-on: ubuntu-latest
+    needs: [full-reactor-build]
+    timeout-minutes: 10
+
+    # Same rationale as the common-meeting-events lane: full-reactor-build runs
+    # `verify -DskipTests`, so without a dedicated lane this module's tests would
+    # exist but never execute in CI. What runs here:
+    #   - the SMS OTP code state machine (hash-only storage, expiry, attempt and
+    #     resend ceilings, single-use);
+    #   - the WireMock contract for the two-leg send chain (auth-service mint
+    #     Basic+form -> access_token; notify internal intent Bearer+camelCase ->
+    #     202) — the tripwire if either side's contract drifts;
+    #   - factory/services registration and the env-only-secret invariant
+    #     (Keycloak persists authenticator config plaintext in its DB).
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'maven'
+
+      # No pre-install: the providers JAR depends on no reactor sibling —
+      # Keycloak is the runtime, every server dependency is scope=provided.
+      - name: Run keycloak-sms-otp-authenticator tests
+        run: ./mvnw -pl keycloak-sms-otp-authenticator test
+
   meeting-service-test:
     name: meeting-service unit + Testcontainers PG test (Faz 24 #410 meeting intelligence)
     runs-on: ubuntu-latest
@@ -157,11 +230,31 @@ jobs:
           java-version: '21'
           cache: 'maven'
 
-      - name: Pre-install reactor deps (common-auth + common-export — not in Maven Central)
-        run: ./mvnw -q -pl common-auth,common-export install -DskipTests
+      # #802 slice 1: common-meeting-events joins the pre-install list — meeting-service
+      # now resolves the shared event contract from it, and `-pl meeting-service` alone
+      # would fail to resolve a reactor sibling that is not in Maven Central.
+      - name: Pre-install reactor deps (common-auth + common-export + common-meeting-events — not in Maven Central)
+        run: ./mvnw -q -pl common-auth,common-export,common-meeting-events install -DskipTests
 
       - name: Run meeting-service tests
         run: ./mvnw -pl meeting-service test
+
+  ethics-service-test:
+    name: ethics-service closed-loop and security contract tests (Faz 35 ES-1/ES-2)
+    runs-on: ubuntu-latest
+    needs: [full-reactor-build]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'maven'
+      - name: Run ethics-service tests
+        run: ./mvnw -pl ethics-service -am test
 
   transcript-service-test:
     name: transcript-service unit + Testcontainers PG test (Faz 24 #411 KVKK m.12 audit)
@@ -188,8 +281,8 @@ jobs:
           java-version: '21'
           cache: 'maven'
 
-      - name: Pre-install reactor deps (common-auth + common-export — not in Maven Central)
-        run: ./mvnw -q -pl common-auth,common-export install -DskipTests
+      - name: Pre-install reactor deps (common-auth + common-export + common-meeting-events — not in Maven Central)
+        run: ./mvnw -q -pl common-auth,common-export,common-meeting-events install -DskipTests
 
       - name: Run transcript-service tests
         run: ./mvnw -pl transcript-service test
@@ -217,8 +310,8 @@ jobs:
           java-version: '21'
           cache: 'maven'
 
-      - name: Pre-install reactor deps (common-auth + common-export — not in Maven Central)
-        run: ./mvnw -q -pl common-auth,common-export install -DskipTests
+      - name: Pre-install reactor deps (common-auth + common-export + common-meeting-events)
+        run: ./mvnw -q -pl common-auth,common-export,common-meeting-events install -DskipTests
 
       - name: Run audit-event-consumer-service tests
         run: ./mvnw -pl audit-event-consumer-service test
@@ -249,6 +342,24 @@ jobs:
           java-version: '21'
           cache: 'maven'
 
+      # gitops#3888: MinIO community images are no longer served anywhere, so the
+      # Object Lock fixture is built from pinned upstream source and cached.
+      - name: Restore MinIO CI fixture image
+        id: minio-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/minio-ci-image.tar
+          key: minio-ci-image-${{ hashFiles('.github/test-images/minio/Dockerfile') }}
+
+      - name: Build MinIO CI fixture from pinned source (cache miss)
+        if: steps.minio-cache.outputs.cache-hit != 'true'
+        run: |
+          docker build -t platform-ci/minio:RELEASE.2025-09-07T16-13-09Z-src07c3a42 .github/test-images/minio
+          docker save platform-ci/minio:RELEASE.2025-09-07T16-13-09Z-src07c3a42 -o /tmp/minio-ci-image.tar
+
+      - name: Load MinIO CI fixture image
+        run: docker load -i /tmp/minio-ci-image.tar
+
       - name: Run audit-retention-worker tests
         run: ./mvnw -pl audit-retention-worker test
 
@@ -276,6 +387,9 @@ jobs:
 
       - name: Pre-install reactor deps (common-auth + common-export — not in Maven Central)
         run: ./mvnw -q -pl common-auth,common-export install -DskipTests
+
+      - name: Pre-install anonymous speaker contract
+        run: ./mvnw -q -pl common-meeting-events install -DskipTests
 
       - name: Run audio-gateway-service tests
         run: ./mvnw -pl audio-gateway-service test
@@ -310,7 +424,42 @@ jobs:
         run: ./mvnw -q -pl common-auth install -DskipTests
 
       - name: Run permission-service Testcontainers integration tests
-        run: ./mvnw -q -pl permission-service test -Pintegration-tests -Dtest='DataAccessIntegrationTest,DataAccessActivationContractTest,ImpersonationSessionIntegrationTest'
+        run: ./mvnw -pl permission-service test -Pintegration-tests -Dtest='DataAccessIntegrationTest,DataAccessActivationContractTest,ImpersonationSessionIntegrationTest'
+
+  common-auth-integration-test:
+    name: common-auth authorization-plane integration tests (#929)
+    runs-on: ubuntu-latest
+    needs: [full-reactor-build]
+    timeout-minutes: 15
+
+    # These three tests guard the authorization plane -- RlsPostgresContainerTest
+    # (tenant isolation), OpenFgaContainerTest (Zanzibar plane) and
+    # RoleTupleCheckIntegrationTest -- and until #929 they ran nowhere. They looked
+    # like coverage in the repo and executed in neither CI nor a local build, because
+    # common-auth had no way to flip Surefire's group filter: an empty
+    # <excludedGroups></excludedGroups> in a profile does not override the inherited
+    # value. common-auth/pom.xml now drives the filter from a property, so the
+    # `integration-tests` profile genuinely inverts it and this job actually runs them.
+    #
+    # Verified locally before this job existed: 6/6, 3/3 and 5/5 respectively. If this
+    # job ever reports "Tests run: 0" while passing, the filter has regressed -- that
+    # is the failure mode the whole issue was about.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'maven'
+
+      - name: Run common-auth Testcontainers integration tests
+        run: |
+          ./mvnw -pl common-auth test -Pintegration-tests \
+            -Dtest='RlsPostgresContainerTest,OpenFgaContainerTest,RoleTupleCheckIntegrationTest'
 
   report-service-mssql-integration-test:
     name: report-service MSSQL Testcontainers integration test (PR-0.5)
@@ -324,7 +473,8 @@ jobs:
     # so Testcontainers picks the daemon up without overrides. The
     # `integration-tests` Maven profile flips Surefire's group filter
     # to include only @Tag("integration") classes — currently just
-    # SqlBuilderMssqlIntegrationTest, WorkcubeQueryAdapterIT in this module.
+    # SqlBuilderMssqlIntegrationTest, WorkcubeQueryAdapterIT and
+    # ProjectActualProviderRepositoryMssqlIntegrationTest in this module.
 
     steps:
       - name: Checkout
@@ -363,7 +513,37 @@ jobs:
           exit 1
 
       - name: Run report-service MSSQL Testcontainers integration tests
-        run: ./mvnw -q -pl report-service test -Pintegration-tests -Dtest='SqlBuilderMssqlIntegrationTest,WorkcubeQueryAdapterIT'
+        run: >-
+          ./mvnw -q -pl report-service test -Pintegration-tests
+          -Dtest='SqlBuilderMssqlIntegrationTest,WorkcubeQueryAdapterIT,ProjectActualProviderRepositoryMssqlIntegrationTest'
+
+  budget-service-postgres-actuals-integration-test:
+    name: budget-service PostgreSQL Testcontainers project actuals
+    runs-on: ubuntu-latest
+    needs: [full-reactor-build]
+    timeout-minutes: 15
+
+    # Project actuals materializes read-only ERP rows into tenant-scoped
+    # PostgreSQL snapshots. The full-reactor lane skips tests, so this
+    # dedicated lane must prove Flyway migrations, RLS, source-document
+    # reconciliation, no-double-counting, append-only versions and
+    # idempotent reload against a real PostgreSQL engine.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'maven'
+
+      - name: Run budget-service PostgreSQL project-actuals integration test
+        run: >-
+          ./mvnw -q -pl budget-service test
+          -Dtest='ProjectActualServicePostgresIntegrationTest'
 
   auth-service-impersonation-it:
     name: auth-service impersonation WireMock IT (Session 47 Faz 1)

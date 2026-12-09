@@ -173,7 +173,7 @@ class RemoteBridgeServerLifecycleTest {
 
         IllegalStateException thrown = assertThrows(IllegalStateException.class,
                 () -> config.remoteBridgeBroker(prod, permitSigner("kid-1"), unusedDurableSink(),
-                        "policy-1", 60_000L, true));
+                        "policy-1", 60_000L, 0, true));
 
         assertTrue(thrown.getMessage().contains("enrollment-backed-crypto-identity-pilot-risk-accepted"),
                 "message was: " + thrown.getMessage());
@@ -186,9 +186,25 @@ class RemoteBridgeServerLifecycleTest {
         nonprod.setActiveProfiles("nonprod");
 
         RemoteBridgeBroker broker = config.remoteBridgeBroker(nonprod, permitSigner("kid-1"), unusedDurableSink(),
-                "policy-1", 60_000L, true);
+                "policy-1", 60_000L, 0, true);
 
         assertNotNull(broker);
+    }
+
+    @Test
+    void viewOnlyPermitTtlIsDisabledByDefaultAndRejectsOutOfBoundsValues() throws Exception {
+        RemoteBridgeServerConfig config = new RemoteBridgeServerConfig();
+        MockEnvironment test = new MockEnvironment();
+        test.setActiveProfiles("test");
+
+        assertNotNull(config.remoteBridgeBroker(test, permitSigner("kid-1"), unusedDurableSink(),
+                "policy-1", 60_000L, 0, false));
+        assertThrows(IllegalArgumentException.class,
+                () -> config.remoteBridgeBroker(test, permitSigner("kid-1"), unusedDurableSink(),
+                        "policy-1", 60_000L, -1, false));
+        assertThrows(IllegalArgumentException.class,
+                () -> config.remoteBridgeBroker(test, permitSigner("kid-1"), unusedDurableSink(),
+                        "policy-1", 60_000L, 600_001L, false));
     }
 
     @Test
@@ -325,6 +341,7 @@ class RemoteBridgeServerLifecycleTest {
                     // T-4a-ii slice-2c: the REAL inbound control plane is wired (INERT→BrokerControlPlane)
                     assertTrue(context.containsBean("remoteBridgeControlPlane"));
                     assertTrue(context.containsBean("remoteBridgeInboundAuditSink"));
+                    assertTrue(context.containsBean("remoteBridgeInboundAuditExecutor"));
                     // T-4a-ii slice-3c: the durable audit sink + the broker are wired (fail-closed, no transport)
                     assertTrue(context.containsBean("remoteBridgeDurableAuditSink"));
                     assertTrue(context.containsBean("remoteBridgeBroker"));
@@ -339,12 +356,20 @@ class RemoteBridgeServerLifecycleTest {
                     MeterRegistry meters = context.getBean(MeterRegistry.class);
                     ControlStreamRegistry registry = context.getBean(ControlStreamRegistry.class);
                     Gauge connectedStreams = meters.find(BRIDGE_CONTROL_STREAMS_CONNECTED).gauge();
+                    Gauge killAckAuditFailure = meters.find(
+                            "remote_access_bridge_operator_kill_ack_audit_failure_latched").gauge();
                     assertNotNull(connectedStreams,
                             "live control-stream gauge must be registered when bridge is enabled");
+                    assertNotNull(killAckAuditFailure,
+                            "operator KILL ACK durable-audit failure latch must be observable");
                     assertEquals(0.0, connectedStreams.value());
+                    assertEquals(0.0, killAckAuditFailure.value());
                     PeerIdentity peer = new PeerIdentity("metric-peer", Optional.empty(), List.of());
                     ControlStreamHandle handle = new ControlStreamHandle(new NoopObserver());
                     registry.register(peer, handle);
+                    assertEquals(0.0, connectedStreams.value(),
+                            "a pre-Hello transport is not a live application CONTROL stream");
+                    assertTrue(registry.absorbAgentHello(peer, handle, () -> { }));
                     assertEquals(1.0, connectedStreams.value());
                     assertTrue(((PrometheusMeterRegistry) meters).scrape()
                                     .contains(BRIDGE_CONTROL_STREAMS_CONNECTED + " 1.0"),

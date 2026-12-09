@@ -120,14 +120,124 @@ security:
     public-key: ${AUTH_SERVICE_JWT_PUBLIC_KEY:}
     key-id: ${SERVICE_JWT_KEY_ID:service-jwt-key-k8s}
   service-clients:
-    user-service: ${SERVICE_CLIENT_USER_SERVICE_SECRET:}
+    clients:
+      user-service:
+        secret: ${SERVICE_CLIENT_USER_SERVICE_SECRET:}
+        allowed-audiences:
+          - permission-service
+          - user-service
+          - notification-orchestrator
+        allowed-permissions:
+          - permissions:read
+          - permissions:write
+          - users:internal
+          - notify:intents:system
+        # Legacy callers may request an audience-only token.
+        require-explicit-permissions: false
+      ethics-service:
+        # Dedicated least-privilege identity for Faz 35 notification intents.
+        # Blank keeps provider delivery disabled until Vault/ESO provisions it.
+        #
+        # ES-203/C widens this same identity to the user directory — but only
+        # to users:display-names:read. Deliberately NOT users:internal: that
+        # permission can read credential material via /internal/by-email, and
+        # a leaked ethics credential must be able to resolve a name and
+        # nothing else. The per-audience map makes the pairing explicit so
+        # neither permission can be minted against the other audience.
+        secret: ${SERVICE_CLIENT_ETHICS_SERVICE_SECRET:}
+        allowed-audiences:
+          - notification-orchestrator
+          - user-service
+        allowed-permissions:
+          - notify:intents:system
+          - users:display-names:read
+        allowed-permissions-by-audience:
+          notification-orchestrator:
+            - notify:intents:system
+          user-service:
+            - users:display-names:read
+        require-explicit-permissions: true
+      keycloak-sms-otp:
+        # Faz 22 Sec / gitops#3212: the Keycloak SMS-OTP authenticator SPI.
+        # The MFA flow's SMS alternative delivers its one-time code through
+        # the notify pipeline, and the internal submit path only honours
+        # SVC_ authorities minted HERE (notify SecurityConfig maps SVC_*
+        # exclusively from this issuer's `perm` claim) — a Keycloak
+        # client-credentials token cannot reach it, which is why Keycloak
+        # itself appears as a service client. Narrowest possible identity:
+        # one audience, one permission, nothing else mintable. A leaked
+        # credential can submit notification intents and nothing more —
+        # it cannot read users, permissions, or credential material.
+        # Blank keeps the client disabled until Vault/ESO provisions it.
+        secret: ${SERVICE_CLIENT_KEYCLOAK_SMS_OTP_SECRET:}
+        allowed-audiences:
+          - notification-orchestrator
+        allowed-permissions:
+          - notify:intents:system
+        require-explicit-permissions: true
+      meeting-ai:
+        # ESO-synced from Vault; blank keeps the client disabled until provisioned.
+        secret: ${SERVICE_CLIENT_MEETING_AI_SECRET:}
+        allowed-audiences:
+          - meeting-service
+          - transcript-service
+        allowed-permissions:
+          - meeting:analysis-result:write
+          - transcript:canonical:read
+          - transcript:analysis-job-capability:issue
+        allowed-permissions-by-audience:
+          meeting-service:
+            - meeting:analysis-result:write
+          transcript-service:
+            - transcript:canonical:read
+            - transcript:analysis-job-capability:issue
+        require-explicit-permissions: true
+      teams-capture-worker:
+        # Separate worker credential; blank leaves minting disabled until provisioned.
+        secret: ${SERVICE_CLIENT_TEAMS_CAPTURE_WORKER_SECRET:}
+        allowed-audiences:
+          - meeting-service
+        allowed-permissions:
+          - meeting:teams-schedule:authorize
+        require-explicit-permissions: true
+      transcript-service:
+        # Blank by default: Vault/ESO provisioning is the activation gate.
+        secret: ${SERVICE_CLIENT_TRANSCRIPT_SERVICE_SECRET:}
+        allowed-audiences:
+          - meeting-service
+        allowed-permissions:
+          - meeting:session:resolve
+        require-explicit-permissions: true
+      meeting-service:
+        # Blank by default: Vault/ESO provisioning is the activation gate.
+        secret: ${SERVICE_CLIENT_MEETING_SERVICE_SECRET:}
+        allowed-audiences:
+          - transcript-service
+          - user-service
+          - notification-orchestrator
+        allowed-permissions:
+          - transcript:session:erase
+          - transcript:canonical:read
+          - users:internal
+          - notify:intents:system
+        # gitops#3507 Görevler assignee resolution: the user-service audience
+        # may only mint the narrow internal-directory permission, and the
+        # transcript permissions stay pinned to the transcript audience.
+        # gitops#3537 Görevler dilim-4b: the notification-orchestrator audience
+        # may only mint the system-intent permission (assignment notifications).
+        allowed-permissions-by-audience:
+          transcript-service: transcript:session:erase,transcript:canonical:read
+          user-service: users:internal
+          notification-orchestrator: notify:intents:system
+        require-explicit-permissions: true
   service-mint:
     # #734: notification-orchestrator + notify:intents:system added to the
     # defaults so the user-service admin-email mint works even before the gitops
     # env override; gitops sets the canonical list explicitly.
-    allowed-audiences: ${SECURITY_SERVICE_MINT_ALLOWED_AUDIENCES:permission-service,user-service,notification-orchestrator}
-    allowed-permissions: ${SECURITY_SERVICE_MINT_ALLOWED_PERMISSIONS:permissions:read,permissions:write,users:internal,notify:intents:system}
+    allowed-audiences: ${SECURITY_SERVICE_MINT_ALLOWED_AUDIENCES:permission-service,user-service,notification-orchestrator,meeting-service,transcript-service}
+    allowed-permissions: ${SECURITY_SERVICE_MINT_ALLOWED_PERMISSIONS:meeting:teams-schedule:authorize,permissions:read,permissions:write,users:internal,users:display-names:read,notify:intents:system,meeting:analysis-result:write,meeting:session:resolve,transcript:canonical:read,transcript:analysis-job-capability:issue,transcript:session:erase}
     rate-limit-per-minute: ${SECURITY_SERVICE_MINT_RATE_LIMIT:120}
+    failed-auth-rate-limit-per-minute: ${SECURITY_SERVICE_MINT_FAILED_AUTH_RATE_LIMIT:30}
   admin-fallback:
     enabled: ${SECURITY_ADMIN_FALLBACK_ENABLED:false}
 

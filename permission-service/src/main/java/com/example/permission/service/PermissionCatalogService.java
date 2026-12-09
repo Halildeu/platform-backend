@@ -39,9 +39,9 @@ public class PermissionCatalogService {
             // Faz 22.5 GA (gitops#1440): endpoint-admin module joins the catalog so
             // the access UI role drawer can grant it (until now grants required an
             // out-of-band OpenFGA tuple seed — RB-22-1-1) and /authz/me resolves it
-            // for tuple-holders. Deliberately NOT seeded into the ADMIN role by
-            // PermissionDataInitializer: owner decision (2026-06-10) keeps device
-            // management opt-in per user/role, not blanket-admin.
+            // for tuple-holders. ADMIN receives MANAGE through the initializer so
+            // the platform-wide ADMIN contract is durable; ENDPOINT_ADMIN_VIEWER
+            // remains the least-privilege read-only delegation path.
             new ModuleCatalogItem("ENDPOINT_ADMIN", "Cihaz Kayıt Yönetimi", List.of("VIEW", "MANAGE")),
             // Faz 24 Meeting Intelligence (ADR-0041 §5 prod-promotion gate): meeting-service
             // (#410) + transcript-service (#411) admin endpoints are @RequireModule-gated on
@@ -62,7 +62,20 @@ public class PermissionCatalogService {
             // IMPERSONATION_AUDIT/SUGGESTIONS/ETHIC precedent) — meeting/transcript admin consoles are
             // platform-admin surfaces. Non-admin roles receive explicit grants via the access drawer.
             new ModuleCatalogItem("MEETING", "Toplantı", List.of("VIEW", "MANAGE")),
-            new ModuleCatalogItem("TRANSCRIPT", "Transkript", List.of("VIEW", "MANAGE"))
+            new ModuleCatalogItem("TRANSCRIPT", "Transkript", List.of("VIEW", "MANAGE")),
+            // Faz 25 P5: platform-web uses this exact key only as the Readiness
+            // Console shell visibility gate. ATS API authority remains the
+            // separate ats.* audience/scope/tenant contract. Candidate evidence
+            // is sensitive, so this module is deliberately opt-in: unlike the
+            // meeting/transcript admin surfaces it is NOT seeded onto ADMIN by
+            // PermissionDataInitializer. Named roles receive an explicit grant.
+            new ModuleCatalogItem("INTERVIEW_EVIDENCE", "Mülakat Kanıtı", List.of("VIEW", "MANAGE")),
+            // Faz 25 Full ATS: product-wide recruiting boundary. This is
+            // deliberately separate from INTERVIEW_EVIDENCE: a recruiter can
+            // manage jobs/applications without gaining access to sensitive
+            // recording/transcript evidence. Explicit-grant-only policy lives
+            // in PermissionModulePolicy.
+            new ModuleCatalogItem("ATS", "Aday Takip Sistemi", List.of("VIEW", "MANAGE"))
     );
 
     private static final List<ActionCatalogItem> ACTIONS = List.of(
@@ -71,7 +84,13 @@ public class PermissionCatalogService {
             new ActionCatalogItem("DELETE_PO", "Sipariş Sil", "PURCHASE", true),
             new ActionCatalogItem("RESET_PASSWORD", "Parola Sıfırla", "USER_MANAGEMENT", true),
             new ActionCatalogItem("DELETE_USER", "Kullanıcı Sil", "USER_MANAGEMENT", true),
-            new ActionCatalogItem("TOGGLE_STATUS", "Durum Değiştir", "USER_MANAGEMENT", true)
+            new ActionCatalogItem("TOGGLE_STATUS", "Durum Değiştir", "USER_MANAGEMENT", true),
+            new ActionCatalogItem("ATS_JOB_MANAGE", "İlan Yönetimi", "ATS", true),
+            new ActionCatalogItem("ATS_APPLICATION_MANAGE", "Başvuru ve Pipeline Yönetimi", "ATS", true),
+            new ActionCatalogItem("ATS_INTERVIEW_MANAGE", "Mülakat Yönetimi", "ATS", true),
+            new ActionCatalogItem("ATS_OFFER_MANAGE", "Teklif ve İşe Alım Yönetimi", "ATS", true),
+            // Destructive privacy operation: never implied by ATS:MANAGE.
+            new ActionCatalogItem("ATS_RETENTION_EXECUTE", "Saklama ve Silme İşlemi", "ATS", true)
     );
 
     // Codex 019dda1c iter-26: dashboard catalog sync (Plan C+ — statik manifest

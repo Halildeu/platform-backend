@@ -4,6 +4,9 @@ import dev.openfga.sdk.api.client.OpenFgaClient;
 import dev.openfga.sdk.api.client.model.ClientCheckRequest;
 import dev.openfga.sdk.api.client.model.ClientExpandRequest;
 import dev.openfga.sdk.api.client.model.ClientListObjectsRequest;
+import dev.openfga.sdk.api.client.model.ClientListUsersRequest;
+import dev.openfga.sdk.api.model.FgaObject;
+import dev.openfga.sdk.api.model.UserTypeFilter;
 import dev.openfga.sdk.api.client.model.ClientReadRequest;
 import dev.openfga.sdk.api.client.model.ClientWriteRequest;
 import dev.openfga.sdk.api.configuration.ClientReadOptions;
@@ -49,6 +52,14 @@ public class OpenFgaAuthzService {
     private final Counter allowCounter;
     private final Counter denyCounter;
 
+    /**
+     * Board #2543 — exact count of pre-ADR-0008 (bare numeric) scope object ids still being read.
+     * This is the authoritative migration signal; the aggregated WARN beside it is only a human
+     * sample. Alert on {@code > 0} after the #2542 backfill to catch a writer that regressed, and
+     * use "sustained zero" as the entry condition for retiring the codec's legacy decode branch.
+     */
+    private final Counter legacyObjectIdCounter;
+
     public OpenFgaAuthzService(OpenFgaClient client, OpenFgaProperties properties) {
         this(client, properties, null);
     }
@@ -81,9 +92,15 @@ public class OpenFgaAuthzService {
                     circuitBreaker, cb -> cb.getState().ordinal())
                     .description("OpenFGA circuit breaker state: 0=CLOSED, 1=OPEN, 2=HALF_OPEN")
                     .register(meterRegistry);
+            // #2543: legacy (pre-ADR-0008) object-id reads — migration progress signal.
+            this.legacyObjectIdCounter = Counter.builder("openfga_legacy_object_id_total")
+                    .description("Pre-ADR-0008 bare-numeric scope object ids accepted on read "
+                            + "(board #2542 writer migration; target: sustained zero)")
+                    .register(meterRegistry);
         } else {
             this.allowCounter = null;
             this.denyCounter = null;
+            this.legacyObjectIdCounter = null;
         }
 
         if (!enabled) {
@@ -212,18 +229,27 @@ public class OpenFgaAuthzService {
     }
 
     /**
-     * List all objects of a type that a user has a relation on.
-     * Example: listObjects("1", "viewer", "company") → ["1", "5"]
-     * Returns object IDs (without type prefix).
+     * The objects of a type a user has a relation on, with "could not ask" kept apart
+     * from "holds it on nothing".
+     *
+     * <p>{@link #listObjects} collapses an open circuit and a transport failure into the
+     * same empty list as a genuine empty answer. That is safe only where the relation is
+     * <em>permissive</em>: losing grants denies access, which fails closed. It inverts for
+     * a <em>negative</em> relation — "who is recused from this case" — where an empty list
+     * reads as "nobody is recused" and an outage silently grants everything it should have
+     * withheld. Callers filtering on a negative relation must use this method and deny when
+     * {@code available} is false.
+     *
+     * <p>Mirrors {@link UserListResult}, which draws the same line for the inverse question.
      */
-    public List<String> listObjects(String userId, String relation, String objectType) {
+    public ObjectListResult listObjectsResult(String userId, String relation, String objectType) {
         if (!enabled) {
-            return devFallbackIds(objectType);
+            return new ObjectListResult(true, devFallbackIds(objectType), "disabled");
         }
         if (!circuitBreaker.allowRequest()) {
-            log.warn("OpenFGA circuit OPEN — returning empty for listObjects: user:{} {} {}",
+            log.warn("OpenFGA circuit OPEN — listObjects unavailable: user:{} {} {}",
                     userId, relation, objectType);
-            return Collections.emptyList();
+            return ObjectListResult.unavailable("circuit_open");
         }
         try {
             var request = new ClientListObjectsRequest()
@@ -233,9 +259,9 @@ public class OpenFgaAuthzService {
 
             var response = client.listObjects(request).get();
             List<String> objects = response.getObjects();
+            circuitBreaker.recordSuccess();
             if (objects == null) {
-                circuitBreaker.recordSuccess();
-                return Collections.emptyList();
+                return new ObjectListResult(true, List.of(), "no_objects");
             }
 
             String prefix = objectType + ":";
@@ -243,14 +269,33 @@ public class OpenFgaAuthzService {
                     .map(o -> o.startsWith(prefix) ? o.substring(prefix.length()) : o)
                     .collect(Collectors.toList());
 
-            circuitBreaker.recordSuccess();
             log.debug("OpenFGA listObjects: user:{} {} {} → {}", userId, relation, objectType, ids);
-            return ids;
+            return new ObjectListResult(true, ids, ids.isEmpty() ? "no_objects" : "ok");
         } catch (Exception e) {
             circuitBreaker.recordFailure();
             log.error("OpenFGA listObjects failed: user:{} {} {}", userId, relation, objectType, e);
-            return Collections.emptyList();
+            return ObjectListResult.unavailable("transport");
         }
+    }
+
+    /** The objects a user has a relation on, or an empty list. See {@link #listObjectsResult}. */
+    public record ObjectListResult(boolean available, List<String> objectIds, String reason) {
+        public static ObjectListResult unavailable(String reason) {
+            return new ObjectListResult(false, List.of(), reason);
+        }
+    }
+
+    /**
+     * List all objects of a type that a user has a relation on.
+     * Example: listObjects("1", "viewer", "company") → ["1", "5"]
+     * Returns object IDs (without type prefix).
+     *
+     * <p>An unreachable policy engine is reported as an empty list. That is the right
+     * default for a permissive relation and the wrong one for a negative relation — see
+     * {@link #listObjectsResult}. Delegates so the two cannot drift.
+     */
+    public List<String> listObjects(String userId, String relation, String objectType) {
+        return listObjectsResult(userId, relation, objectType).objectIds();
     }
 
     /**
@@ -260,18 +305,80 @@ public class OpenFgaAuthzService {
         if (!enabled) {
             return devFallbackLongIds(objectType);
         }
-        return listObjects(userId, relation, objectType).stream()
-                .map(id -> {
-                    try {
-                        return Long.parseLong(id);
-                    } catch (NumberFormatException e) {
-                        log.warn("Non-numeric object ID skipped: {}", id);
-                        return null;
-                    }
-                })
-                .filter(id -> id != null)
-                .collect(Collectors.toSet());
+        Set<Long> ids = new java.util.LinkedHashSet<>();
+        // Board #2543: legacy ids are counted and reported ONCE per call, not once per id.
+        // Rationale below, next to the summary emit.
+        List<Long> legacyIds = new ArrayList<>();
+        for (String raw : listObjects(userId, relation, objectType)) {
+            // ADR-0008 § "Object id encoding": the canonical id is the slug (project:wc-project-1204),
+            // NOT a bare number. The previous bare Long.parseLong here dropped every canonical id
+            // ("Non-numeric object ID skipped") — so grants written by the canonical path
+            // (POST /api/v1/access/scope → DataAccessScopeTupleEncoder) returned 201 but never
+            // reached /authz/me.allowedScopes, and the user kept getting 403 (board #2531).
+            java.util.Optional<ScopeObjectIdCodec.DecodedObjectId> decoded =
+                    ScopeObjectIdCodec.decode(objectType, raw);
+            if (decoded.isEmpty()) {
+                // Unknown shape: do NOT guess. Skipping stays the behaviour, but it is now a real
+                // anomaly (not the normal canonical path), so keep it loud. Deliberately NOT
+                // aggregated like the legacy case below: an undecodable id is unbounded-cardinality
+                // corruption, not an expected migration state, so every occurrence is worth a line.
+                log.warn("Undecodable OpenFGA object id skipped: type={} id={} (expected ADR-0008 "
+                        + "canonical slug or legacy numeric)", objectType, raw);
+                continue;
+            }
+            if (decoded.get().legacyNumeric() && ScopeObjectIdCodec.supports(objectType)) {
+                // Pre-ADR-0008 tuple (TupleSyncService wrote bare numerics before #2542). Still
+                // honoured so live access is not revoked; accumulated for the per-call summary.
+                legacyIds.add(decoded.get().id());
+            }
+            ids.add(decoded.get().id());
+        }
+        emitLegacyObjectIdSignal(objectType, legacyIds);
+        return ids;
     }
+
+    /**
+     * Board #2543 — report legacy (pre-ADR-0008) scope object ids as ONE aggregated signal per
+     * {@link #listObjectIds} call plus a counter metric.
+     *
+     * <p><b>Why the previous shape did not survive production.</b> The #2531 migration WARN fired
+     * once per legacy id. {@code listObjectIds} runs on every scope-cache miss, so the log volume
+     * was <em>users x scopes x cache-miss rate</em> — a user with 200 legacy project scopes
+     * produced 200 identical lines per miss. That is the classic pattern where a migration hint
+     * becomes log flood, the flood gets muted, and the muting then hides the real signal.
+     *
+     * <p><b>The durable shape.</b> The authoritative signal is the
+     * {@code openfga_legacy_object_id_total} counter — it is exact, aggregatable, alertable, and
+     * costs nothing per event, so it stays correct at any volume. The log line is a bounded
+     * <em>sample</em> for a human reading the pod log: one line per call, carrying the count and
+     * at most {@value #LEGACY_SAMPLE_LIMIT} example ids in canonical form so the operator can see
+     * which writer still needs migrating. Log volume is now bounded by call rate rather than
+     * tuple count.
+     *
+     * <p>This is a transition-period instrument: once the #2542 backfill/cleanup lands and the
+     * counter sits at zero, the legacy branch of {@link ScopeObjectIdCodec#decode} can be retired
+     * and this method removed with it.
+     */
+    private void emitLegacyObjectIdSignal(String objectType, List<Long> legacyIds) {
+        if (legacyIds.isEmpty()) {
+            return;
+        }
+        if (legacyObjectIdCounter != null) {
+            legacyObjectIdCounter.increment(legacyIds.size());
+        }
+        String samples = legacyIds.stream()
+                .limit(LEGACY_SAMPLE_LIMIT)
+                .map(id -> ScopeObjectIdCodec.encode(objectType, id))
+                .collect(Collectors.joining(", "));
+        log.warn("Legacy non-canonical OpenFGA object ids accepted: type={} count={} "
+                        + "(ADR-0008 canonical forms e.g. [{}]{}) — writer migration is board #2542; "
+                        + "metric openfga_legacy_object_id_total",
+                objectType, legacyIds.size(), samples,
+                legacyIds.size() > LEGACY_SAMPLE_LIMIT ? ", …" : "");
+    }
+
+    /** Max legacy ids named in one aggregated WARN — a sample for humans, not the full set. */
+    private static final int LEGACY_SAMPLE_LIMIT = 5;
 
     /**
      * Read a user's ACTUAL stored relationship tuples for the given object
@@ -632,6 +739,65 @@ public class OpenFgaAuthzService {
     public record CheckResult(boolean allowed, String reason) {}
 
     /**
+     * Who holds a relation on an object, and whether the question could be asked at all.
+     *
+     * <p>{@link #listObjects} answers an unavailable store with an empty list, which is
+     * the right shape for filtering a view — showing nothing is a safe degradation. It is
+     * the wrong shape here: a caller populating a picker cannot tell "nobody holds this"
+     * from "the store did not answer", and the second must not be presented as the first.
+     */
+    public record UserListResult(boolean available, List<String> subjects, String reason) {
+        public static UserListResult unavailable(String reason) {
+            return new UserListResult(false, List.of(), reason);
+        }
+    }
+
+    /**
+     * The subjects holding {@code relation} on one object — the inverse of
+     * {@link #listObjects}, which asks what one subject can reach.
+     *
+     * <p>There is deliberately no dev fallback. Every other method here answers a
+     * disabled store by allowing, because a check that cannot run should not block local
+     * work. An enumeration has no equivalent: an invented list of subjects is not a
+     * permissive default, it is fiction, and a caller would show it to someone.
+     */
+    public UserListResult listUsers(String relation, String objectType, String objectId) {
+        if (!enabled) {
+            return UserListResult.unavailable("openfga-disabled");
+        }
+        if (!circuitBreaker.allowRequest()) {
+            log.warn("OpenFGA circuit OPEN — cannot enumerate {} on {}:{}",
+                    relation, objectType, objectId);
+            return UserListResult.unavailable("circuit-open");
+        }
+        try {
+            var request = new ClientListUsersRequest()
+                    ._object(new FgaObject().type(objectType).id(objectId))
+                    .relation(relation)
+                    .userFilters(List.of(new UserTypeFilter().type("user")));
+            var users = client.listUsers(request).get().getUsers();
+            if (users == null) {
+                circuitBreaker.recordSuccess();
+                return new UserListResult(true, List.of(), "empty");
+            }
+            List<String> subjects = users.stream()
+                    .map(u -> u.getObject() == null ? null : u.getObject().getId())
+                    .filter(java.util.Objects::nonNull)
+                    .distinct()
+                    .sorted()
+                    .collect(Collectors.toList());
+            circuitBreaker.recordSuccess();
+            log.debug("OpenFGA listUsers: {} on {}:{} → {} subject(s)",
+                    relation, objectType, objectId, subjects.size());
+            return new UserListResult(true, subjects, "ok");
+        } catch (Exception error) {
+            circuitBreaker.recordFailure();
+            log.error("OpenFGA listUsers failed: {} on {}:{}", relation, objectType, objectId, error);
+            return UserListResult.unavailable("error");
+        }
+    }
+
+    /**
      * 2026-04-18 OI-03 Bug 2 (Codex 019da431 Option A): object types that
      * define a `blocked` relation in the OpenFGA model. Probing `blocked`
      * on scope types (company / organization / project / warehouse / branch)
@@ -748,14 +914,50 @@ public class OpenFgaAuthzService {
      * cached {@link #check}).
      */
     public boolean checkNoCache(String userId, String relation, String objectType, String objectId) {
+        return checkNoCacheResult(userId, relation, objectType, objectId).allowed();
+    }
+
+    /** Dispatch-time check: bypass both caches and fail closed when the policy engine is disabled. */
+    public CheckResult checkPrincipalFreshResult(String principal, String relation, String objectType, String objectId) {
+        if (!enabled || !circuitBreaker.allowRequest()) return new CheckResult(false, "unavailable");
+        try {
+            var request = new ClientCheckRequest().user(principal).relation(relation)._object(objectType + ":" + objectId);
+            var options = new dev.openfga.sdk.api.configuration.ClientCheckOptions()
+                    .consistency(dev.openfga.sdk.api.model.ConsistencyPreference.HIGHER_CONSISTENCY);
+            var response = client.check(request, options).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            if (response == null || response.getAllowed() == null) return new CheckResult(false, "unavailable");
+            boolean allowed = Boolean.TRUE.equals(response.getAllowed());
+            circuitBreaker.recordSuccess();
+            if (allowed && allowCounter != null) allowCounter.increment();
+            if (!allowed && denyCounter != null) denyCounter.increment();
+            return new CheckResult(allowed, allowed ? "granted" : "no_relation");
+        } catch (Exception error) {
+            if (error instanceof InterruptedException) Thread.currentThread().interrupt();
+            circuitBreaker.recordFailure();
+            if (denyCounter != null) denyCounter.increment();
+            return new CheckResult(false, "unavailable");
+        }
+    }
+
+    /**
+     * Cache-bypassing check with an explicit unavailable state.
+     *
+     * <p>The boolean {@link #checkNoCache} contract intentionally collapses an
+     * unavailable policy engine into {@code false} for positive authorization
+     * checks. Callers that query a negative relation (for example conflict or
+     * recusal) must not interpret that fail-closed {@code false} as "relation
+     * absent". They use this result-bearing form and reject {@code unavailable}.
+     */
+    public CheckResult checkNoCacheResult(
+            String userId, String relation, String objectType, String objectId) {
         if (!enabled) {
-            return true;
+            return new CheckResult(true, "granted");
         }
         if (!circuitBreaker.allowRequest()) {
             if (denyCounter != null) denyCounter.increment();
             log.warn("OpenFGA circuit OPEN — denying access (no-cache): user:{} {} {}:{}",
                     userId, relation, objectType, objectId);
-            return false;
+            return new CheckResult(false, "unavailable");
         }
         try {
             var request = new ClientCheckRequest()
@@ -769,13 +971,13 @@ public class OpenFgaAuthzService {
             if (!allowed && denyCounter != null) denyCounter.increment();
             log.debug("OpenFGA checkNoCache: user:{} {} {}:{} -> {}",
                     userId, relation, objectType, objectId, allowed);
-            return allowed;
+            return new CheckResult(allowed, allowed ? "granted" : "no_relation");
         } catch (Exception e) {
             circuitBreaker.recordFailure();
             if (denyCounter != null) denyCounter.increment();
             log.error("OpenFGA checkNoCache failed, denying access: user:{} {} {}:{}",
                     userId, relation, objectType, objectId, e);
-            return false;
+            return new CheckResult(false, "unavailable");
         }
     }
 

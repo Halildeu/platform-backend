@@ -9,6 +9,8 @@ import org.springframework.stereotype.Repository;
 
 import com.example.user.model.User;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 
 @Repository
@@ -43,6 +45,17 @@ public interface UserRepository extends JpaRepository<User, Long>, JpaSpecificat
      * @return Optional<User> if a row with that subject exists
      */
     Optional<User> findByKcSubject(String kcSubject);
+
+    /**
+     * Faz 35 ES-203/C — batch display-name resolution for the ethics picker.
+     *
+     * <p>Soft-deleted rows are excluded on purpose: an erased person's name
+     * must not resurface through a directory lookup, and a caller receives
+     * the same silence for "deleted" as for "never existed" — the endpoint
+     * must not become an existence oracle for erased identities.
+     */
+    @Query("select u from User u where u.kcSubject in :subjects and u.deletedAt is null")
+    List<User> findActiveByKcSubjectIn(@Param("subjects") Collection<String> subjects);
 
     /**
      * Find a user by case-insensitive email match.
@@ -92,4 +105,53 @@ public interface UserRepository extends JpaRepository<User, Long>, JpaSpecificat
     @Modifying(clearAutomatically = true)
     @Query("update User u set u.sessionTimeoutMinutes = :timeout where u.sessionTimeoutMinutes is null or u.sessionTimeoutMinutes < 1")
     int normalizeSessionTimeouts(@Param("timeout") int timeout);
+
+    /** Projection for the login-name reconcile — subject + cached name only. */
+    interface KcUsernameRow {
+        String getKcSubject();
+        String getKcUsername();
+    }
+
+    /**
+     * Every active row that is bound to a Keycloak user, with its cached login
+     * name. Read as a projection so the reconcile can diff without loading
+     * entities it has no intention of mutating (gitops#3291).
+     */
+    @Query("select u.kcSubject as kcSubject, u.kcUsername as kcUsername from User u "
+            + "where u.kcSubject is not null and u.deletedAt is null")
+    List<KcUsernameRow> findKcUsernameRows();
+
+    /**
+     * Write one cached login name.
+     * <p>
+     * A targeted JPQL update rather than a loaded-entity save: {@code kc_username}
+     * is a cache of a Keycloak fact, so it must not bump {@code @Version} and
+     * make an unrelated concurrent edit of that user fail an optimistic-lock
+     * check it should never have been part of.
+     */
+    @org.springframework.transaction.annotation.Transactional
+    @Modifying(clearAutomatically = true)
+    @Query("update User u set u.kcUsername = :username where u.kcSubject = :subject")
+    int applyKcUsername(@Param("subject") String subject, @Param("username") String username);
+
+    /**
+     * Move a cached last-login forward, never backward (gitops#3297).
+     * <p>
+     * The {@code lastLogin < :at} guard is the whole point and it belongs in the
+     * statement, not in the caller: Keycloak only keeps login events for its
+     * retention window, so a user whose last sign-in has aged out yields no
+     * event, and an unguarded write would erase a timestamp that is still true.
+     * Putting the comparison in SQL also makes two concurrent reconciles safe
+     * without a lock — the older one simply updates nothing.
+     * <p>
+     * Like {@code applyKcUsername} this deliberately does not bump
+     * {@code @Version}: it caches a Keycloak fact and must not make an unrelated
+     * concurrent edit of that user fail an optimistic-lock check.
+     */
+    @org.springframework.transaction.annotation.Transactional
+    @Modifying(clearAutomatically = true)
+    @Query("update User u set u.lastLogin = :at "
+            + "where u.kcSubject = :subject and (u.lastLogin is null or u.lastLogin < :at)")
+    int advanceLastLogin(@Param("subject") String subject,
+                         @Param("at") java.time.LocalDateTime at);
 }

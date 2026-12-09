@@ -35,7 +35,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(classes = UserApplication.class, webEnvironment = WebEnvironment.MOCK)
+// AuthzUpstreamStub must be listed explicitly: when @SpringBootTest declares `classes`, nested
+// @TestConfiguration classes are not picked up automatically.
+@SpringBootTest(classes = {UserApplication.class, UserControllerV1Test.AuthzUpstreamStub.class},
+        webEnvironment = WebEnvironment.MOCK)
 @AutoConfigureMockMvc
 @Import(TestSecurityConfig.class)
 @TestPropertySource(properties = {
@@ -50,6 +53,52 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.main.allow-bean-definition-overriding=true"
 })
 class UserControllerV1Test {
+
+    /**
+     * Stands in for permission-service (board #2556).
+     *
+     * <p>Every authorized request now reads the authorization revision, and an unreadable
+     * revision is refused rather than assumed unchanged — that refusal is what stops a revoked
+     * grant from surviving (~271s measured on k3d-test). This test has no permission-service: the
+     * call used to fail on DNS and loadContext quietly fell back to JWT-derived authority.
+     *
+     * <p>Answering the revision here — while leaving /authz/me unavailable — keeps these
+     * assertions on the path they were written against and declares the dependency instead of
+     * relying on a DNS failure.
+     *
+     * <p>Nested and written out in full on purpose: an @Import'ed config is processed before the
+     * application's own @Configuration and loses the override, and an inherited @Bean method did
+     * not register either.
+     */
+    @org.springframework.boot.test.context.TestConfiguration
+    static class AuthzUpstreamStub {
+        @org.springframework.context.annotation.Bean(name = "plainWebClientBuilder")
+        @org.springframework.context.annotation.Primary
+        org.springframework.web.reactive.function.client.WebClient.Builder stubPlainWebClientBuilder() {
+            return org.springframework.web.reactive.function.client.WebClient.builder()
+                    .exchangeFunction(request -> {
+                                            if (request.url().getPath().endsWith("/api/v1/authz/version")) {
+                        return reactor.core.publisher.Mono.just(
+                                org.springframework.web.reactive.function.client.ClientResponse
+                                        .create(org.springframework.http.HttpStatus.OK)
+                                        .header("Content-Type", "application/json")
+                                        .body("{\"authzVersion\":1}")
+                                        .build());
+                    }
+                    // /authz/me: authority now comes ONLY from permission-service — the JWT fallback
+                    // was removed (it made the token its own authority). So the stub must answer with
+                    // the permissions these suites assert against, rather than letting the call fail.
+                    return reactor.core.publisher.Mono.just(
+                            org.springframework.web.reactive.function.client.ClientResponse
+                                    .create(org.springframework.http.HttpStatus.OK)
+                                    .header("Content-Type", "application/json")
+                                    .body("{\"userId\":\"1\",\"permissions\":[\"VIEW_USERS\",\"MANAGE_USERS\"],"
+                                            + "\"allowedScopes\":[],\"superAdmin\":false}")
+                                    .build());
+                    });
+        }
+    }
+
 
     @Autowired
     private MockMvc mockMvc;
@@ -347,6 +396,31 @@ class UserControllerV1Test {
                 .andExpect(jsonPath("$.name").value("Profile Owner"))
                 .andExpect(jsonPath("$.email").value("profile-me@example.com"));
     }
+
+    // Board #2555 — /api/v1/users/me previously fell through to /{id} and produced 500
+    // NumberFormatException("me"). The explicit /me mapping must resolve the caller directly
+    // and return the same UserDetailDto as /me/profile.
+    @Test
+    void getCurrentUser_returnsDetailDtoForMeAlias() throws Exception {
+        User saved = ensureUserExists("me-alias@example.com");
+        saved.setName("Me Alias Owner");
+        User persisted = userRepository.save(saved);
+        String token = issueToken(persisted.getEmail());
+
+        mockMvc.perform(get("/api/v1/users/me")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(persisted.getId()))
+                .andExpect(jsonPath("$.name").value("Me Alias Owner"))
+                .andExpect(jsonPath("$.email").value("me-alias@example.com"));
+    }
+
+    // Board #2555 also lists a 500-vs-4xx contract gap on unmapped/non-numeric paths, but
+    // that side of the issue needs a global exception mapper change (a wrapping handler
+    // currently converts the framework's no-match into 500). That is a separate slice —
+    // this PR only fixes the /me alias. Numeric-only constraint on the @GetMapping is kept
+    // as defence-in-depth so the controller never sees a non-numeric input, even if the
+    // wrapping handler is later corrected.
 
     @Test
     void updateCurrentUserProfile_updatesDisplayNameWithoutUserUpdatePermission() throws Exception {

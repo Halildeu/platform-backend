@@ -34,6 +34,29 @@ public interface AudioChunkDispatcher {
     DispatchOutcome dispatch(ChunkDispatchCommand cmd);
 
     /**
+     * Notify the downstream path that a session reached its terminal state.
+     *
+     * <p>The default is intentionally a no-op so metadata-only dispatchers keep their
+     * existing behaviour. Direct-STT uses this lifecycle signal to flush a final bounded
+     * in-memory audio window without delaying the finish response.
+     */
+    default void finishSession(final SessionFinishCommand cmd) {
+        // No buffered audio in the base dispatcher implementations.
+    }
+
+    /**
+     * Discard session-local downstream state after a server-side terminal decision.
+     *
+     * <p>This signal is different from {@link #finishSession(SessionFinishCommand)}:
+     * finish may flush a short tail to STT, while expiry/abandon must discard that tail.
+     * Implementations must not release audio already queued or in flight; those bytes keep
+     * their own terminal refund responsibility.
+     */
+    default void discardSession(final SessionDiscardCommand cmd) {
+        // No buffered audio in the base dispatcher implementations.
+    }
+
+    /**
      * Gateway-built command — fields derived from session record + JWT (NOT client headers).
      * Codex {@code 019e8df2} iter-2 absorb: meetingId/deviceId/language/audioFormat/
      * sampleRateHz/channels SessionRecord'tan; correlationId controller'dan.
@@ -45,6 +68,8 @@ public interface AudioChunkDispatcher {
             String meetingId,
             String deviceId,
             String language,
+            String sttProvider,
+            String transcriptionMode,
             AudioFormat audioFormat,
             int sampleRateHz,
             int channels,
@@ -52,6 +77,62 @@ public interface AudioChunkDispatcher {
             long chunkStartedAtMs,
             String correlationId,
             AudioChunkPayload payload
+    ) {
+        public ChunkDispatchCommand(
+                final String sessionId,
+                final Long tenantId,
+                final Long userId,
+                final String meetingId,
+                final String deviceId,
+                final String language,
+                final AudioFormat audioFormat,
+                final int sampleRateHz,
+                final int channels,
+                final long chunkSeq,
+                final long chunkStartedAtMs,
+                final String correlationId,
+                final AudioChunkPayload payload) {
+            this(sessionId, tenantId, userId, meetingId, deviceId, language, "internal", "balanced",
+                    audioFormat, sampleRateHz, channels, chunkSeq, chunkStartedAtMs,
+                    correlationId, payload);
+        }
+
+        public ChunkDispatchCommand(
+                final String sessionId,
+                final Long tenantId,
+                final Long userId,
+                final String meetingId,
+                final String deviceId,
+                final String language,
+                final String sttProvider,
+                final AudioFormat audioFormat,
+                final int sampleRateHz,
+                final int channels,
+                final long chunkSeq,
+                final long chunkStartedAtMs,
+                final String correlationId,
+                final AudioChunkPayload payload) {
+            this(sessionId, tenantId, userId, meetingId, deviceId, language, sttProvider,
+                    "balanced", audioFormat, sampleRateHz, channels, chunkSeq, chunkStartedAtMs,
+                    correlationId, payload);
+        }
+    }
+
+    /** Gateway-derived terminal-session metadata; never contains raw audio or credentials. */
+    record SessionFinishCommand(
+            String sessionId,
+            Long tenantId,
+            Long userId,
+            String correlationId
+    ) {
+    }
+
+    /** Gateway-derived abandoned/expired-session metadata; contains no raw audio. */
+    record SessionDiscardCommand(
+            String sessionId,
+            Long tenantId,
+            Long userId,
+            String correlationId
     ) {
     }
 

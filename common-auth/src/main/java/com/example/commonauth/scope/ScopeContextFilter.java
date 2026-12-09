@@ -89,18 +89,39 @@ public class ScopeContextFilter extends OncePerRequestFilter {
             return ScopeContext.empty(null);
         }
 
-        // OpenFgaScopeReader handles cache + parallel fetch internally
-        // and propagates exceptions; preserve the pre-PR-BE-10
-        // ScopeContextFilter contract: production OpenFGA fail → dev
-        // scope fallback (NOT empty), so a misconfigured/outage cluster
-        // still serves the dev YAML scope rather than failing all
-        // requests with empty scope.
+        // OpenFgaScopeReader handles cache + parallel fetch internally and
+        // propagates exceptions. In production an authorization dependency
+        // failure is not evidence of access: keep the authenticated identity
+        // for diagnostics/RLS but grant no company/project/warehouse scope.
+        // Dev YAML scope remains available only when OpenFGA is explicitly
+        // disabled above.
         try {
-            return scopeReader.readScopeContext(userId);
+            return scopeReader.readScopeContext(userId, extractKcSubjectAlias());
         } catch (Exception e) {
-            log.error("Failed to build ScopeContext from OpenFGA for user {}, falling back to dev scope", userId, e);
-            return buildDevScopeContext();
+            log.error("Failed to build ScopeContext from OpenFGA for user {}; failing closed", userId, e);
+            return ScopeContext.empty(userId);
         }
+    }
+
+    /**
+     * The product grant path keys OpenFGA tuples by the Keycloak subject
+     * (data_access scope outbox writes {@code user:<kc-uuid>} unconditionally),
+     * while {@link #extractUserId()} prefers the resolved numeric platform id
+     * once the principal exists in users_db. Reading with only the numeric
+     * subject makes every UUID-keyed tuple invisible the moment the numeric
+     * identity appears (#2530 family; measured live on gitops#3468: the same
+     * token read company scope fine before its users_db row existed and lost
+     * it right after). The reader's dual-subject overload (#2531 mirror)
+     * exists precisely for this; it ignores a blank alias or one equal to the
+     * primary id, so the extra argument is a no-op for principals whose
+     * primary id already is the KC subject.
+     */
+    private String extractKcSubjectAlias() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated()) {
+            return null;
+        }
+        return auth.getPrincipal() instanceof Jwt jwt ? jwt.getSubject() : null;
     }
 
     private ScopeContext buildDevScopeContext() {

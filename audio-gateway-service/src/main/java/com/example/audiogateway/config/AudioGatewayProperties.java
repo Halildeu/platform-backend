@@ -23,7 +23,9 @@ public class AudioGatewayProperties {
      */
     @jakarta.annotation.PostConstruct
     public void validate() {
+        bounds.validate();
         dispatcher.validate();
+        audit.validate();
         directStt.validate();
         meetingAccess.validate();
     }
@@ -86,8 +88,39 @@ public class AudioGatewayProperties {
         private long maxChunkBytes = 262_144L;
         private int maxBufferedSeconds = 30;
         private int maxSessionMinutes = 60;
+        private long sessionExpirySweepMs = 30_000L;
         private int admissionQueueCapacity = 1_000;
         private int maxActiveSessions = 1_000;
+
+        /**
+         * Fail-closed startup validation for {@code maxBufferedSeconds} — the subject
+         * of the #428 owner decision (acceptance #6). It is the server-observed
+         * undelivered-audio backlog bound; an invalid / negative / zero value is a
+         * misconfiguration, not a "disabled" signal, so it fails startup rather than
+         * silently bounding nothing.
+         *
+         * <p>{@code maxSessionMinutes=0} is a supported (degenerate) value — sessions
+         * expire at creation time, exercised by {@code SessionExpiryContractTest}. A
+         * negative duration and a non-positive sweep cadence are invalid. Session duration,
+         * buffered audio and chunk size remain independent bounds.
+         */
+        public void validate() {
+            if (maxBufferedSeconds <= 0) {
+                throw new IllegalStateException(
+                        "audio.gateway.bounds.max-buffered-seconds must be positive, got "
+                                + maxBufferedSeconds);
+            }
+            if (maxSessionMinutes < 0) {
+                throw new IllegalStateException(
+                        "audio.gateway.bounds.max-session-minutes must be non-negative, got "
+                                + maxSessionMinutes);
+            }
+            if (sessionExpirySweepMs <= 0L) {
+                throw new IllegalStateException(
+                        "audio.gateway.bounds.session-expiry-sweep-ms must be positive, got "
+                                + sessionExpirySweepMs);
+            }
+        }
 
         public long getMaxChunkBytes() {
             return maxChunkBytes;
@@ -111,6 +144,14 @@ public class AudioGatewayProperties {
 
         public void setMaxSessionMinutes(final int maxSessionMinutes) {
             this.maxSessionMinutes = maxSessionMinutes;
+        }
+
+        public long getSessionExpirySweepMs() {
+            return sessionExpirySweepMs;
+        }
+
+        public void setSessionExpirySweepMs(final long sessionExpirySweepMs) {
+            this.sessionExpirySweepMs = sessionExpirySweepMs;
         }
 
         public int getAdmissionQueueCapacity() {
@@ -301,6 +342,16 @@ public class AudioGatewayProperties {
         /** DEFAULT-OFF — see {@link DirectStt}. */
         private boolean enabled = false;
 
+        /** Selected provider adapter. Existing deployments default to the internal service. */
+        private Provider provider = Provider.INTERNAL;
+
+        /**
+         * Providers that a client may select for a new session. Empty preserves the legacy
+         * single-provider contract by exposing only {@link #provider}.
+         */
+        private java.util.Set<Provider> selectableProviders =
+                java.util.EnumSet.noneOf(Provider.class);
+
         /**
          * live-stt {@code /transcribe} absolute URL (e.g.
          * {@code https://10.99.0.2:8000/transcribe} over the WireGuard+mTLS tunnel,
@@ -332,18 +383,50 @@ public class AudioGatewayProperties {
         private int maxResponseBytes = 262_144;
 
         /**
+         * Memory-only PCM16 window aggregation before the live-stt hop (Faz 24 #231).
+         * Direct-STT itself is default-off; once enabled, aggregation is the safe default
+         * because forwarding every recorder chunk cannot keep pace with Whisper inference.
+         */
+        private final Aggregation aggregation = new Aggregation();
+
+        /**
          * App-layer TLS / mTLS settings for the direct-STT hop. DEFAULT-OFF so existing
          * local/test HTTP MockWebServer paths stay unchanged; real cross-server meeting
          * audio enables this per ADR-0031 + B+ I7.
          */
         private final Tls tls = new Tls();
 
+        /** Speechmatics Realtime API settings. Used only when provider=speechmatics. */
+        private final Speechmatics speechmatics = new Speechmatics();
+
         /**
-         * Optional transcript-result stream handoff. This is transcript content, not
-         * raw audio; it is config-gated so source can ship before a live evidence run
-         * flips the result stream path.
+         * Durable transcript-result stream handoff. This is transcript content, not raw
+         * audio. It may remain off while direct-STT is off, but startup fails closed when
+         * direct-STT is enabled without this handoff.
          */
         private final TranscriptResultStream transcriptResultStream = new TranscriptResultStream();
+
+        /** Default-off gateway-to-live-stt WebSocket bridge for Faz 24 #184. */
+        private final Streaming streaming = new Streaming();
+
+        /**
+         * Faz 24 İ4 — cadenced trigger of meeting-ai {@code /analyze/live} over
+         * accumulated transcript segments. DEFAULT-OFF so existing deployments
+         * do not silently start posting to a service that may not yet be
+         * reachable; enabling requires {@code base-url} to be a valid absolute
+         * URL. Content is transcript text (already PII-guarded by meeting-ai's
+         * redactor); no raw audio ever leaves this hop.
+         */
+        private final LiveAnalyze liveAnalyze = new LiveAnalyze();
+
+        /**
+         * Faz 24 — fold consecutive committed chunks into sentence-level lines so one
+         * spoken sentence stops arriving as five to ten transcript rows. DEFAULT-OFF:
+         * enabling adds a second, differently-statused event per line, and a client that
+         * has not been taught to distinguish them would render both the line and the
+         * fragments it was folded from.
+         */
+        private final SentenceAssembly sentenceAssembly = new SentenceAssembly();
 
         /**
          * Fail-closed validation (Codex {@code 019eeb5f} REVISE point 10): when enabled,
@@ -352,31 +435,44 @@ public class AudioGatewayProperties {
          */
         public void validate() {
             if (!enabled) {
+                if (streaming.isEnabled()) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.enabled must be true when streaming is enabled");
+                }
                 return;
             }
-            if (transcribeUrl == null || transcribeUrl.isBlank()) {
+            if (sentenceAssembly.isEnabled() && !aggregation.isEnabled()) {
+                // Sentence assembly reconciles order and detects a reconnect by the
+                // sequence-space epoch, and only the aggregation window can name a space.
+                // Without it the sink would fall back to comparing transports, which
+                // cannot see a socket reconnecting and lets a straggler flip the session
+                // back and forth. Refusing to start is honest; silently degrading to a
+                // weaker ordering guarantee is not.
                 throw new IllegalStateException(
-                        "audio.gateway.direct-stt.transcribe-url must be set when direct-stt is enabled");
+                        "audio.gateway.direct-stt.aggregation.enabled must be true when "
+                                + "sentence-assembly.enabled is true (assembly needs the "
+                                + "aggregation window to identify a sequence space)");
             }
-            final java.net.URI uri;
-            try {
-                uri = java.net.URI.create(transcribeUrl.trim());
-            } catch (final IllegalArgumentException ex) {
+            if (provider == null) {
                 throw new IllegalStateException(
-                        "audio.gateway.direct-stt.transcribe-url is not a valid URI", ex);
+                        "audio.gateway.direct-stt.provider must be internal or speechmatics");
             }
-            final String scheme = uri.getScheme();
-            if (scheme == null
-                    || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+            final java.util.Set<Provider> effectiveProviders = effectiveSelectableProviders();
+            if (!effectiveProviders.contains(provider)) {
                 throw new IllegalStateException(
-                        "audio.gateway.direct-stt.transcribe-url must be http or https, got scheme="
-                                + scheme);
+                        "audio.gateway.direct-stt.provider must be included in selectable-providers");
             }
-            if (tls.isEnabled() && !"https".equalsIgnoreCase(scheme)) {
+            if (effectiveProviders.contains(Provider.INTERNAL)) {
+                validateInternalProvider();
+            }
+            if (effectiveProviders.contains(Provider.SPEECHMATICS)) {
+                speechmatics.validate();
+            }
+            if (provider == Provider.SPEECHMATICS && streaming.isEnabled()) {
                 throw new IllegalStateException(
-                        "audio.gateway.direct-stt.tls.enabled=true requires an https transcribe-url");
+                        "audio.gateway.direct-stt.streaming.enabled is not supported when the "
+                                + "default provider is speechmatics; use the bounded REST path");
             }
-            tls.validate();
             if (maxInFlight <= 0) {
                 throw new IllegalStateException(
                         "audio.gateway.direct-stt.max-in-flight must be positive, got " + maxInFlight);
@@ -390,7 +486,14 @@ public class AudioGatewayProperties {
                         "audio.gateway.direct-stt.max-response-bytes must be positive, got "
                                 + maxResponseBytes);
             }
+            aggregation.validate();
             transcriptResultStream.validate();
+            streaming.validate(tls.isEnabled());
+            if (!transcriptResultStream.isEnabled()) {
+                throw new IllegalStateException(
+                        "audio.gateway.direct-stt.transcript-result-stream.enabled must be true "
+                                + "when direct-stt is enabled");
+            }
         }
 
         public boolean isEnabled() {
@@ -399,6 +502,48 @@ public class AudioGatewayProperties {
 
         public void setEnabled(final boolean enabled) {
             this.enabled = enabled;
+        }
+
+        public Provider getProvider() {
+            return provider;
+        }
+
+        public void setProvider(final Provider provider) {
+            this.provider = provider;
+        }
+
+        public java.util.Set<Provider> getSelectableProviders() {
+            return selectableProviders;
+        }
+
+        public void setSelectableProviders(final java.util.Set<Provider> selectableProviders) {
+            this.selectableProviders = selectableProviders == null || selectableProviders.isEmpty()
+                    ? java.util.EnumSet.noneOf(Provider.class)
+                    : java.util.EnumSet.copyOf(selectableProviders);
+        }
+
+        public java.util.Set<Provider> effectiveSelectableProviders() {
+            if (selectableProviders == null || selectableProviders.isEmpty()) {
+                return java.util.Set.of(provider);
+            }
+            return java.util.Set.copyOf(selectableProviders);
+        }
+
+        /** Resolve an omitted client value to the configured default without silent fallback. */
+        public String resolveRequestedProvider(final String requested) {
+            if (requested == null || requested.isBlank()) {
+                return provider.name().toLowerCase(java.util.Locale.ROOT);
+            }
+            final Provider parsed;
+            try {
+                parsed = Provider.valueOf(requested.trim().toUpperCase(java.util.Locale.ROOT));
+            } catch (final IllegalArgumentException ex) {
+                throw new IllegalArgumentException("Unsupported STT provider", ex);
+            }
+            if (!effectiveSelectableProviders().contains(parsed)) {
+                throw new IllegalArgumentException("STT provider is not selectable");
+            }
+            return parsed.name().toLowerCase(java.util.Locale.ROOT);
         }
 
         public String getTranscribeUrl() {
@@ -441,12 +586,591 @@ public class AudioGatewayProperties {
             this.maxResponseBytes = maxResponseBytes;
         }
 
+        public Aggregation getAggregation() {
+            return aggregation;
+        }
+
         public Tls getTls() {
             return tls;
         }
 
+        public Speechmatics getSpeechmatics() {
+            return speechmatics;
+        }
+
         public TranscriptResultStream getTranscriptResultStream() {
             return transcriptResultStream;
+        }
+
+        public Streaming getStreaming() {
+            return streaming;
+        }
+
+        public LiveAnalyze getLiveAnalyze() {
+            return liveAnalyze;
+        }
+
+        public SentenceAssembly getSentenceAssembly() {
+            return sentenceAssembly;
+        }
+
+        private void validateInternalProvider() {
+            if (transcribeUrl == null || transcribeUrl.isBlank()) {
+                throw new IllegalStateException(
+                        "audio.gateway.direct-stt.transcribe-url must be set when provider=internal");
+            }
+            final java.net.URI uri;
+            try {
+                uri = java.net.URI.create(transcribeUrl.trim());
+            } catch (final IllegalArgumentException ex) {
+                throw new IllegalStateException(
+                        "audio.gateway.direct-stt.transcribe-url is not a valid URI", ex);
+            }
+            final String scheme = uri.getScheme();
+            if (scheme == null
+                    || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+                throw new IllegalStateException(
+                        "audio.gateway.direct-stt.transcribe-url must be http or https, got scheme="
+                                + scheme);
+            }
+            if (tls.isEnabled() && !"https".equalsIgnoreCase(scheme)) {
+                throw new IllegalStateException(
+                        "audio.gateway.direct-stt.tls.enabled=true requires an https transcribe-url");
+            }
+            tls.validate();
+        }
+
+        public enum Provider {
+            INTERNAL,
+            SPEECHMATICS
+        }
+
+        /**
+         * Faz 24 — sentence assembly bounds.
+         *
+         * <p>live-stt commits on an acoustic boundary (a forced commit every few
+         * seconds, or 0.7 s of silence), so a speaker who pauses mid-sentence has the
+         * sentence cut and each cut renders as its own row. These bounds decide when the
+         * gateway closes an assembled line, and they live here — one canonical policy —
+         * rather than in each client, so desktop and web cannot drift apart.
+         */
+        public static class SentenceAssembly {
+            private boolean enabled = false;
+            /** Close a line after this much buffered speech even without punctuation. */
+            private int maxSpeechMs = 12_000;
+            /** Close a line after this much buffered text even without punctuation. */
+            private int maxChars = 200;
+            /** Close a line when committed speech stops for this long. */
+            private long idleMs = 2_000L;
+            /** How often the idle/eviction sweep runs. */
+            private long sweepIntervalMs = 1_000L;
+
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            public void setEnabled(boolean enabled) {
+                this.enabled = enabled;
+            }
+
+            public int getMaxSpeechMs() {
+                return maxSpeechMs;
+            }
+
+            public void setMaxSpeechMs(int maxSpeechMs) {
+                this.maxSpeechMs = maxSpeechMs;
+            }
+
+            public int getMaxChars() {
+                return maxChars;
+            }
+
+            public void setMaxChars(int maxChars) {
+                this.maxChars = maxChars;
+            }
+
+            public long getIdleMs() {
+                return idleMs;
+            }
+
+            public void setIdleMs(long idleMs) {
+                this.idleMs = idleMs;
+            }
+
+            public long getSweepIntervalMs() {
+                return sweepIntervalMs;
+            }
+
+            public void setSweepIntervalMs(long sweepIntervalMs) {
+                this.sweepIntervalMs = sweepIntervalMs;
+            }
+        }
+
+        /**
+         * Faz 24 İ4 — live-analysis trigger config.
+         *
+         * <p>Aggregates transcript segments per meeting; on every {@code segmentWindow}
+         * results the accumulator sends the joined transcript to meeting-ai
+         * {@code POST /analyze/live} with a monotonically increasing
+         * {@code segment_seq}. Errors are swallowed (logged + metered): a broken
+         * live-analyze relay MUST NOT slow or fail the STT forwarding path.
+         *
+         * <p>Underfilled windows flush after maxWaitMs without requiring more
+         * speech. The existing request cadence and single-flight still apply.
+         */
+        public static class LiveAnalyze {
+            private boolean enabled = false;
+            private boolean sentenceTriggered = false;
+
+            public boolean isSentenceTriggered() { return sentenceTriggered; }
+            public void setSentenceTriggered(boolean value) { sentenceTriggered = value; }
+            /** Absolute meeting-ai base URL (e.g. https://ai.acik.com). No trailing slash. */
+            private String baseUrl = "";
+            /** Every N transcript results per meeting trigger a POST. */
+            private int segmentWindow = 5;
+            /** Minimum time between live-analysis request starts for one meeting. */
+            private int minIntervalMs = 15_000;
+            /** Maximum accumulation wait from the first unflushed fragment. */
+            private int maxWaitMs = 15_000;
+            /** WebClient connect + read timeout in ms (default 5s). */
+            private int timeoutMs = 5_000;
+            /** Optional bearer token; when empty the request goes unauthenticated. */
+            private String bearerToken = "";
+
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            public void setEnabled(boolean enabled) {
+                this.enabled = enabled;
+            }
+
+            public String getBaseUrl() {
+                return baseUrl;
+            }
+
+            public void setBaseUrl(String baseUrl) {
+                this.baseUrl = baseUrl;
+            }
+
+            public int getSegmentWindow() {
+                return segmentWindow;
+            }
+
+            public void setSegmentWindow(int segmentWindow) {
+                this.segmentWindow = segmentWindow;
+            }
+
+            public int getMinIntervalMs() {
+                return minIntervalMs;
+            }
+
+            public void setMinIntervalMs(int minIntervalMs) {
+                if (minIntervalMs < 0 || minIntervalMs > 300_000) {
+                    throw new IllegalArgumentException("live analyze minIntervalMs must be 0..300000");
+                }
+                this.minIntervalMs = minIntervalMs;
+            }
+
+            public int getTimeoutMs() {
+                return timeoutMs;
+            }
+
+            public int getMaxWaitMs() {
+                return maxWaitMs;
+            }
+
+            public void setMaxWaitMs(int maxWaitMs) {
+                if (maxWaitMs < 100 || maxWaitMs > 300_000) {
+                    throw new IllegalArgumentException("live analyze maxWaitMs must be 100..300000");
+                }
+                this.maxWaitMs = maxWaitMs;
+            }
+
+            public void setTimeoutMs(int timeoutMs) {
+                this.timeoutMs = timeoutMs;
+            }
+
+            public String getBearerToken() {
+                return bearerToken;
+            }
+
+            public void setBearerToken(String bearerToken) {
+                this.bearerToken = bearerToken;
+            }
+
+            /** True when the configured base URL carries a pinned TLS identity. */
+            public boolean isSecureBaseUrl() {
+                if (baseUrl == null || baseUrl.isBlank()) {
+                    return false;
+                }
+                try {
+                    final String scheme = java.net.URI.create(baseUrl.trim()).getScheme();
+                    return scheme != null && scheme.equalsIgnoreCase("https");
+                } catch (final IllegalArgumentException ex) {
+                    return false;
+                }
+            }
+
+            public void validate() {
+                validate(false);
+            }
+
+            /**
+             * @param mutualTlsConfigured whether {@code direct-stt.tls} is enabled. When it
+             *     is, a plaintext base URL is refused: the deployment that carries client
+             *     certificates must not reach meeting-ai without a pinned server identity
+             *     (ADR-0031; the first enable was reverted in gitops#2779 for exactly this).
+             */
+            public void validate(final boolean mutualTlsConfigured) {
+                if (!enabled) return;
+                if (baseUrl == null || baseUrl.isBlank()) {
+                    throw new IllegalStateException(
+                        "audio.gateway.direct-stt.live-analyze.base-url must be set when live-analyze is enabled");
+                }
+                try {
+                    final java.net.URI uri = java.net.URI.create(baseUrl.trim());
+                    final String scheme = uri.getScheme();
+                    if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
+                        throw new IllegalStateException(
+                            "audio.gateway.direct-stt.live-analyze.base-url must be http(s), got: " + scheme);
+                    }
+                } catch (final IllegalArgumentException ex) {
+                    throw new IllegalStateException(
+                        "audio.gateway.direct-stt.live-analyze.base-url is not a valid URI", ex);
+                }
+                if (mutualTlsConfigured && !isSecureBaseUrl()) {
+                    throw new IllegalStateException(
+                        "audio.gateway.direct-stt.live-analyze.base-url must be https when "
+                            + "audio.gateway.direct-stt.tls is enabled");
+                }
+                if (segmentWindow < 1) {
+                    throw new IllegalStateException(
+                        "audio.gateway.direct-stt.live-analyze.segment-window must be >= 1");
+                }
+                if (timeoutMs < 100) {
+                    throw new IllegalStateException(
+                        "audio.gateway.direct-stt.live-analyze.timeout-ms must be >= 100");
+                }
+            }
+        }
+
+        public static class Streaming {
+            private boolean enabled = false;
+            private String streamUrl = "";
+            private int maxFrameBytes = 65_535;
+            private int maxTerminalControlBytes = 64;
+            private int maxClientControlBytes = 4_096;
+            private long readyTimeoutMs = 240_000L;
+            private long terminalDrainTimeoutMs = 90_000L;
+            private int sourceHistoryMaxBytes = 4_194_304;
+
+            void validate(final boolean tlsEnabled) {
+                if (!enabled) {
+                    return;
+                }
+                if (streamUrl == null || streamUrl.isBlank()) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.stream-url must be set when streaming is enabled");
+                }
+                final java.net.URI uri;
+                try {
+                    uri = java.net.URI.create(streamUrl.trim());
+                } catch (IllegalArgumentException error) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.stream-url is not a valid URI",
+                            error);
+                }
+                final String scheme = uri.getScheme();
+                if (!"ws".equalsIgnoreCase(scheme) && !"wss".equalsIgnoreCase(scheme)) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.stream-url must use ws or wss");
+                }
+                if (tlsEnabled && !"wss".equalsIgnoreCase(scheme)) {
+                    throw new IllegalStateException(
+                            "direct-stt TLS requires a wss streaming URL");
+                }
+                if (maxFrameBytes <= 0 || maxFrameBytes > 65_535) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.max-frame-bytes must be in [1,65535]");
+                }
+                if (maxTerminalControlBytes < 14 || maxTerminalControlBytes > 1_024) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.max-terminal-control-bytes must be in [14,1024]");
+                }
+                if (maxClientControlBytes < 64 || maxClientControlBytes > 4_096) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.max-client-control-bytes must be in [64,4096]");
+                }
+                if (readyTimeoutMs <= 0L || readyTimeoutMs > 600_000L) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.ready-timeout-ms must be in [1,600000]");
+                }
+                if (terminalDrainTimeoutMs <= 0L || terminalDrainTimeoutMs > 180_000L) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.terminal-drain-timeout-ms must be in [1,180000]");
+                }
+                if (sourceHistoryMaxBytes < maxFrameBytes
+                        || sourceHistoryMaxBytes > 16_777_216) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.streaming.source-history-max-bytes "
+                                    + "must be in [max-frame-bytes,16777216]");
+                }
+            }
+
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            public void setEnabled(final boolean enabled) {
+                this.enabled = enabled;
+            }
+
+            public String getStreamUrl() {
+                return streamUrl;
+            }
+
+            public void setStreamUrl(final String streamUrl) {
+                this.streamUrl = streamUrl;
+            }
+
+            public int getMaxFrameBytes() {
+                return maxFrameBytes;
+            }
+
+            public void setMaxFrameBytes(final int maxFrameBytes) {
+                this.maxFrameBytes = maxFrameBytes;
+            }
+
+            public int getMaxTerminalControlBytes() {
+                return maxTerminalControlBytes;
+            }
+
+            public void setMaxTerminalControlBytes(final int maxTerminalControlBytes) {
+                this.maxTerminalControlBytes = maxTerminalControlBytes;
+            }
+
+            public int getMaxClientControlBytes() {
+                return maxClientControlBytes;
+            }
+
+            public void setMaxClientControlBytes(final int maxClientControlBytes) {
+                this.maxClientControlBytes = maxClientControlBytes;
+            }
+
+            public long getReadyTimeoutMs() {
+                return readyTimeoutMs;
+            }
+
+            public void setReadyTimeoutMs(final long readyTimeoutMs) {
+                this.readyTimeoutMs = readyTimeoutMs;
+            }
+
+            public long getTerminalDrainTimeoutMs() {
+                return terminalDrainTimeoutMs;
+            }
+
+            public void setTerminalDrainTimeoutMs(final long terminalDrainTimeoutMs) {
+                this.terminalDrainTimeoutMs = terminalDrainTimeoutMs;
+            }
+
+            public int getSourceHistoryMaxBytes() {
+                return sourceHistoryMaxBytes;
+            }
+
+            public void setSourceHistoryMaxBytes(final int sourceHistoryMaxBytes) {
+                this.sourceHistoryMaxBytes = sourceHistoryMaxBytes;
+            }
+        }
+
+        public static class Aggregation {
+            private boolean enabled = true;
+            private int windowSeconds = 5;
+            private int maxBufferedSessions = 64;
+
+            void validate() {
+                if (!enabled) {
+                    return;
+                }
+                if (windowSeconds < 5 || windowSeconds > 30) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.aggregation.window-seconds must be in [5,30], got "
+                                    + windowSeconds);
+                }
+                if (maxBufferedSessions <= 0) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.aggregation.max-buffered-sessions must be positive, got "
+                                    + maxBufferedSessions);
+                }
+            }
+
+            public boolean isEnabled() {
+                return enabled;
+            }
+
+            public void setEnabled(final boolean enabled) {
+                this.enabled = enabled;
+            }
+
+            public int getWindowSeconds() {
+                return windowSeconds;
+            }
+
+            public void setWindowSeconds(final int windowSeconds) {
+                this.windowSeconds = windowSeconds;
+            }
+
+            public int getMaxBufferedSessions() {
+                return maxBufferedSessions;
+            }
+
+            public void setMaxBufferedSessions(final int maxBufferedSessions) {
+                this.maxBufferedSessions = maxBufferedSessions;
+            }
+        }
+
+        public static class Speechmatics {
+            /** Speechmatics self-service realtime endpoint, without the language suffix. */
+            private String realtimeUrl = "wss://eu2.rt.speechmatics.com/v2";
+
+            /** Bound from a Secret; never logged or committed. */
+            private String apiKey = "";
+
+            /** Speechmatics language pack identifier appended to the realtime endpoint. */
+            private String language = "tr";
+
+            /** Finalization latency requested from Speechmatics. */
+            private double maxDelaySeconds = 2.0d;
+
+            /**
+             * Speechmatics vendor default is "flexible" (engine may slightly exceed
+             * max_delay to keep a formatted entity intact in one final); "fixed"
+             * enforces the strict cap at the cost of formatting and risks mid-word
+             * cuts near the 0.7 floor.
+             */
+            private String maxDelayMode = "flexible";
+
+            /** Maximum raw PCM bytes per AddAudio WebSocket frame. */
+            private int audioChunkBytes = 32_768;
+
+            /** Maximum wait for provider AudioAdded acknowledgements before EOF. */
+            private int audioAckTimeoutMs = 10_000;
+
+            /** Allows ws:// only for loopback protocol tests. Never enable in deployment. */
+            private boolean allowInsecure = false;
+
+            void validate() {
+                if (apiKey == null || apiKey.isBlank()) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.api-key must be set "
+                                    + "when provider=speechmatics");
+                }
+                if (language == null || !language.matches("[A-Za-z]{2,3}([_-][A-Za-z]{2,4})?")) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.language is invalid");
+                }
+                if (maxDelaySeconds < 0.7d || maxDelaySeconds > 10.0d) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.max-delay-seconds "
+                                    + "must be in [0.7,10.0]");
+                }
+                if (!"flexible".equals(maxDelayMode) && !"fixed".equals(maxDelayMode)) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.max-delay-mode "
+                                    + "must be flexible or fixed");
+                }
+                if (audioChunkBytes < 1_024 || audioChunkBytes > 65_535) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.audio-chunk-bytes "
+                                    + "must be in [1024,65535]");
+                }
+                if (audioAckTimeoutMs < 100 || audioAckTimeoutMs > 60_000) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.audio-ack-timeout-ms "
+                                    + "must be in [100,60000]");
+                }
+                final java.net.URI uri;
+                try {
+                    uri = java.net.URI.create(realtimeUrl == null ? "" : realtimeUrl.trim());
+                } catch (final IllegalArgumentException ex) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.realtime-url is invalid", ex);
+                }
+                final String scheme = uri.getScheme();
+                if (!"wss".equalsIgnoreCase(scheme)
+                        && !(allowInsecure && "ws".equalsIgnoreCase(scheme))) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.realtime-url must use wss");
+                }
+                if (uri.getHost() == null || uri.getHost().isBlank()) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.speechmatics.realtime-url must have a host");
+                }
+            }
+
+            public String getRealtimeUrl() {
+                return realtimeUrl;
+            }
+
+            public void setRealtimeUrl(final String realtimeUrl) {
+                this.realtimeUrl = realtimeUrl;
+            }
+
+            public String getApiKey() {
+                return apiKey;
+            }
+
+            public void setApiKey(final String apiKey) {
+                this.apiKey = apiKey;
+            }
+
+            public String getLanguage() {
+                return language;
+            }
+
+            public void setLanguage(final String language) {
+                this.language = language;
+            }
+
+            public double getMaxDelaySeconds() {
+                return maxDelaySeconds;
+            }
+
+            public void setMaxDelaySeconds(final double maxDelaySeconds) {
+                this.maxDelaySeconds = maxDelaySeconds;
+            }
+
+            public String getMaxDelayMode() {
+                return maxDelayMode;
+            }
+
+            public void setMaxDelayMode(final String maxDelayMode) {
+                this.maxDelayMode = maxDelayMode;
+            }
+
+            public int getAudioChunkBytes() {
+                return audioChunkBytes;
+            }
+
+            public void setAudioChunkBytes(final int audioChunkBytes) {
+                this.audioChunkBytes = audioChunkBytes;
+            }
+
+            public int getAudioAckTimeoutMs() {
+                return audioAckTimeoutMs;
+            }
+
+            public void setAudioAckTimeoutMs(final int audioAckTimeoutMs) {
+                this.audioAckTimeoutMs = audioAckTimeoutMs;
+            }
+
+            public boolean isAllowInsecure() {
+                return allowInsecure;
+            }
+
+            public void setAllowInsecure(final boolean allowInsecure) {
+                this.allowInsecure = allowInsecure;
+            }
         }
 
         public static class Tls {
@@ -518,7 +1242,7 @@ public class AudioGatewayProperties {
         }
 
         public static class TranscriptResultStream {
-            /** DEFAULT-OFF — emits parsed transcript text to a Redis result stream when true. */
+            /** Required when direct-STT is enabled; emits parsed transcript text to Redis. */
             private boolean enabled = false;
 
             /** Redis stream key for direct-STT transcript result handoff. */
@@ -538,6 +1262,8 @@ public class AudioGatewayProperties {
 
             /** SSE keepalive cadence; must stay below edge/proxy read timeout. */
             private long heartbeatIntervalMs = 15_000L;
+            private long deliveryAttemptTimeoutMs = 2_000L;
+            private long deliveryTotalTimeoutMs = 15_000L;
 
             void validate() {
                 if (!enabled) {
@@ -563,6 +1289,17 @@ public class AudioGatewayProperties {
                 if (pollIntervalMs <= 0 || heartbeatIntervalMs <= 0) {
                     throw new IllegalStateException(
                             "audio.gateway.direct-stt.transcript-result-stream SSE intervals must be positive");
+                }
+                if (deliveryAttemptTimeoutMs <= 0L || deliveryAttemptTimeoutMs > 30_000L) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.transcript-result-stream.delivery-attempt-timeout-ms "
+                                    + "must be in [1,30000]");
+                }
+                if (deliveryTotalTimeoutMs < deliveryAttemptTimeoutMs
+                        || deliveryTotalTimeoutMs > 60_000L) {
+                    throw new IllegalStateException(
+                            "audio.gateway.direct-stt.transcript-result-stream.delivery-total-timeout-ms "
+                                    + "must be in [delivery-attempt-timeout-ms,60000]");
                 }
             }
 
@@ -620,6 +1357,22 @@ public class AudioGatewayProperties {
 
             public void setHeartbeatIntervalMs(final long heartbeatIntervalMs) {
                 this.heartbeatIntervalMs = heartbeatIntervalMs;
+            }
+
+            public long getDeliveryAttemptTimeoutMs() {
+                return deliveryAttemptTimeoutMs;
+            }
+
+            public void setDeliveryAttemptTimeoutMs(final long deliveryAttemptTimeoutMs) {
+                this.deliveryAttemptTimeoutMs = deliveryAttemptTimeoutMs;
+            }
+
+            public long getDeliveryTotalTimeoutMs() {
+                return deliveryTotalTimeoutMs;
+            }
+
+            public void setDeliveryTotalTimeoutMs(final long deliveryTotalTimeoutMs) {
+                this.deliveryTotalTimeoutMs = deliveryTotalTimeoutMs;
             }
         }
     }
@@ -778,7 +1531,7 @@ public class AudioGatewayProperties {
      *
      * <p>The {@code AudioGatewayAuditSink} emission point is wired to a Redis
      * Stream producer ({@code RedisStreamAuditSink}) only when
-     * {@code audiogateway.audit.redis.enabled=true}. DEFAULT-OFF: the
+     * {@code audio.gateway.audit.redis.enabled=true}. DEFAULT-OFF: the
      * {@link com.example.audiogateway.service.NoOpAudioGatewayAuditSink} stays
      * the bean otherwise, so live behaviour does not change until an overlay
      * flips the flag (mirrors the dispatcher {@code mode=noop|redis} discipline).
@@ -794,27 +1547,39 @@ public class AudioGatewayProperties {
             return redis;
         }
 
+        public void validate() {
+            redis.validate();
+        }
+
         public static class Redis {
             /** DEFAULT-OFF — see {@link Audit}. */
             private boolean enabled = false;
             /** Audit event stream key (consumer reads the same key). */
             private String streamKey = "audit:events";
             /**
-             * Optional MAXLEN cap on the audit stream (approximate trim).
+             * Legacy compatibility property for the shared audit stream.
              *
              * <p><b>DEFAULT 0 = NO producer-side trim — and it must stay that
              * way for KVKK audit integrity.</b> A positive MAXLEN would let the
              * producer evict the oldest audit entries before the immutable
              * consumer has persisted them → audit-event loss (KVKK m.12 violation).
-             * Stream growth is instead bounded by (a) the consumer keeping up
-             * (its consumer-lag health indicator surfaces backpressure / XPENDING
-             * over threshold as DOWN) and (b) poison entries being parked in the
-             * consumer's DLQ stream rather than looping. The 7yr archive/expiry of
+             * Stream growth is instead bounded by (a) the durable consumer atomically
+             * ACKing and deleting each source entry after PostgreSQL persistence or
+             * DLQ parking, and (b) its health indicator surfacing both XPENDING and
+             * source-stream length thresholds. The 7yr archive/expiry of
              * persisted rows is the #1250 retention-worker follow-up, not a
-             * producer trim. Only set a cap if a non-KVKK stream ever reuses this
-             * sink.
+             * producer trim. Every event type shares this stream, so any non-zero
+             * value is rejected at startup and the producer never reads it.
              */
             private long maxLen = 0L;
+
+            void validate() {
+                if (maxLen != 0L) {
+                    throw new IllegalStateException(
+                            "audio.gateway.audit.redis.max-len must be 0; producer-side trimming "
+                                    + "can evict unpersisted audit evidence");
+                }
+            }
 
             public boolean isEnabled() {
                 return enabled;

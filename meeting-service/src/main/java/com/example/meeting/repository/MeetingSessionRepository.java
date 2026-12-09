@@ -8,6 +8,7 @@ import org.springframework.data.repository.query.Param;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.time.Instant;
 
 /**
  * Repository for {@link MeetingSession} — Faz 24 (#410).
@@ -30,6 +31,15 @@ public interface MeetingSessionRepository extends JpaRepository<MeetingSession, 
             @Param("meetingId") UUID meetingId, @Param("orgId") UUID orgId);
 
     @Query("""
+            select min(s.startedAt)
+            from MeetingSession s
+            where s.meetingId = :meetingId
+              and (s.orgId = :orgId or (s.orgId is null and s.tenantId = :orgId))
+            """)
+    Optional<Instant> findEarliestStartedAtVisibleToOrg(
+            @Param("meetingId") UUID meetingId, @Param("orgId") UUID orgId);
+
+    @Query("""
             select s
             from MeetingSession s
             where s.id = :id
@@ -39,5 +49,17 @@ public interface MeetingSessionRepository extends JpaRepository<MeetingSession, 
     Optional<MeetingSession> findByIdAndMeetingIdVisibleToOrg(
             @Param("id") UUID id,
             @Param("meetingId") UUID meetingId,
+            @Param("orgId") UUID orgId);
+
+    @Query("""
+            select s
+            from MeetingSession s
+            where s.meetingId = :meetingId
+              and s.externalSessionId = :externalSessionId
+              and (s.orgId = :orgId or (s.orgId is null and s.tenantId = :orgId))
+            """)
+    Optional<MeetingSession> findByExternalSessionIdVisibleToOrg(
+            @Param("meetingId") UUID meetingId,
+            @Param("externalSessionId") String externalSessionId,
             @Param("orgId") UUID orgId);
 }

@@ -26,13 +26,17 @@ import com.example.endpointadmin.remoteaccess.bridge.orchestrator.PeerEvidencePa
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.PeerTrustLedger;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.OperatorOutcome;
+import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionDuressSignalOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionCloseOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionOpenOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSession;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSessionStore;
+import com.example.endpointadmin.remoteaccess.bridge.orchestrator.SessionDuressSignalStore;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.TrustEvidenceAssembler;
 import com.example.endpointadmin.remoteaccess.bridge.proto.Envelope;
 import com.example.endpointadmin.remoteaccess.bridge.wire.RemoteBridgeProtoAdapter;
+import com.example.endpointadmin.remoteaccess.policy.RemoteViewSessionPolicyResolver;
+import com.example.endpointadmin.remoteaccess.policy.SignedRemoteViewSessionPolicy;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 
@@ -46,10 +50,21 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Faz 22.6 T-4a-ii slice-4b-2 (Codex 019ebd7f) — the operator service routes the broker verdict to the
@@ -84,12 +99,25 @@ class RemoteBridgeOperatorServiceTest {
         }
     }
 
+    private static AuditEvent killAppliedAck(String sessionId, long epochMillis) {
+        String canonical = sessionId + "\n" + ControlStreamRegistry.EVENT_AGENT_KILL_APPLIED + "\n" + epochMillis;
+        try {
+            String contentHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(canonical.getBytes(StandardCharsets.UTF_8)));
+            return new AuditEvent(sessionId, ControlStreamRegistry.EVENT_AGENT_KILL_APPLIED,
+                    contentHash, epochMillis);
+        } catch (Exception impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
     /** A broker with a no-op audit sink — KILL/DENY use best-effort audit (not the durable record gate). */
     private static RemoteBridgeBroker broker() {
         RemoteBridgePermitSigner signer = new RemoteBridgePermitSigner(
                 ecKeyPair().getPrivate(), "kid-1", RemoteBridgePermitSigner.PERMIT_ALG);
         RemoteBridgeAuditSink sink = event -> { };
-        return new RemoteBridgeBroker(true, RemoteSessionPolicyEngine.PILOT, signer, sink, "rb-v1", 60_000L);
+        return new RemoteBridgeBroker(true, RemoteSessionPolicyEngine.PILOT, signer, sink,
+                "rb-v1", 60_000L, 600_000L);
     }
 
     private static RemoteBridgeAuditSink operatorAuditSink() {
@@ -111,10 +139,26 @@ class RemoteBridgeOperatorServiceTest {
     /** A capturing CONTROL StreamObserver so a transport kill/permit is observable. */
     private static final class CapturingObserver implements StreamObserver<Envelope> {
         final List<Envelope> sent = new ArrayList<>();
+        RemoteBridgeSession monitoredSession;
+        CountDownLatch killEntered;
+        CountDownLatch releaseKill;
+        boolean sessionMonitorHeldOnWrite;
         boolean completed;
 
         @Override public void onNext(Envelope value) {
+            if (monitoredSession != null) {
+                sessionMonitorHeldOnWrite |= Thread.holdsLock(monitoredSession);
+            }
             sent.add(value);
+            if (value.hasKill() && killEntered != null && releaseKill != null) {
+                killEntered.countDown();
+                try {
+                    releaseKill.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
+            }
         }
 
         @Override public void onError(Throwable t) { }
@@ -122,6 +166,14 @@ class RemoteBridgeOperatorServiceTest {
         @Override public void onCompleted() {
             completed = true;
         }
+    }
+
+    private static void registerHelloReady(ControlStreamRegistry registry,
+                                           PeerIdentity peer,
+                                           ControlStreamHandle handle) {
+        registry.register(peer, handle);
+        assertTrue(registry.absorbAgentHello(peer, handle, () -> { }),
+                "the test transport must model a validated AgentHello before operator traffic");
     }
 
     private static final class RecordingAuditSink implements RemoteBridgeAuditSink {
@@ -134,6 +186,31 @@ class RemoteBridgeOperatorServiceTest {
 
         boolean hasExact(String eventType) {
             return eventTypes.contains(eventType);
+        }
+    }
+
+    private static final class LatchingNonBlankAuditSink implements RemoteBridgeAuditSink {
+        final List<AuditEvent> events = new ArrayList<>();
+        boolean broken;
+
+        @Override
+        public void record(AuditEvent event) {
+            if (broken) {
+                throw new IllegalStateException("recording sink is latched broken");
+            }
+            if (event == null || event.contentHash() == null || event.contentHash().isBlank()) {
+                broken = true;
+                throw new IllegalStateException("blank durable audit content hash");
+            }
+            events.add(event);
+        }
+
+        boolean hasEventPrefix(String prefix) {
+            return events.stream().anyMatch(event -> event.eventType().startsWith(prefix));
+        }
+
+        boolean allContentHashesLookSha256() {
+            return events.stream().allMatch(event -> event.contentHash().matches("[0-9a-f]{64}"));
         }
     }
 
@@ -165,6 +242,64 @@ class RemoteBridgeOperatorServiceTest {
         };
     }
 
+    @Test
+    void policyModeRequiresExplicitAgentFeatureBeforeSendingAnyPrompt() {
+        RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+        ControlStreamRegistry registry = new ControlStreamRegistry();
+        CapturingObserver observer = new CapturingObserver();
+        PeerIdentity peer = new PeerIdentity("peer-policy", Optional.of("dev-1"), List.of());
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
+        TrustEvidenceAssembler evidence = mock(TrustEvidenceAssembler.class);
+        when(evidence.peerSupportsFeature(peer.transportPeerKey(),
+                RemoteViewSessionPolicyResolver.AGENT_FEATURE, NOW)).thenReturn(false);
+        RemoteViewSessionPolicyResolver resolver = mock(RemoteViewSessionPolicyResolver.class);
+        RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store, evidence, broker(), registry,
+                operatorAuditSink(), () -> NOW, 120_000L);
+        service.configureSessionPolicyResolver(resolver);
+
+        SessionOpenOutcome outcome = service.openSession(new SessionRequest("policy-s1", "dev-1", "operator@x",
+                "support", Set.of(RemoteSessionCapability.VIEW_ONLY)), peer, TENANT, "Operator X");
+
+        assertFalse(outcome.opened());
+        assertEquals("POLICY_AGENT_UNSUPPORTED", outcome.rejectReason());
+        assertTrue(observer.sent.isEmpty(), "an unsupported agent receives no legacy consent prompt");
+        assertEquals(0, store.liveCount(), "the just-opened session is killed and evicted");
+        verify(resolver, never()).resolveAndSign(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void policyModeBindsAuditsAndSendsTheExactSignedEnvelope() {
+        RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+        ControlStreamRegistry registry = new ControlStreamRegistry();
+        CapturingObserver observer = new CapturingObserver();
+        RecordingAuditSink audit = new RecordingAuditSink();
+        PeerIdentity peer = new PeerIdentity("peer-policy", Optional.of("dev-1"), List.of());
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
+        TrustEvidenceAssembler evidence = mock(TrustEvidenceAssembler.class);
+        when(evidence.peerSupportsFeature(peer.transportPeerKey(),
+                RemoteViewSessionPolicyResolver.AGENT_FEATURE, NOW)).thenReturn(true);
+        RemoteViewSessionPolicyResolver resolver = mock(RemoteViewSessionPolicyResolver.class);
+        String digest = "sha256:" + "d".repeat(64);
+        when(resolver.resolveAndSign(org.mockito.ArgumentMatchers.any())).thenReturn(
+                new SignedRemoteViewSessionPolicy("{\"schemaVersion\":\"remote-view-session-policy-envelope-v1\"}",
+                        digest, "sha256:" + "e".repeat(64), "policy-key-1", "sha256:" + "f".repeat(64)));
+        RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store, evidence, broker(), registry,
+                audit, () -> NOW, 120_000L);
+        service.configureSessionPolicyResolver(resolver);
+
+        SessionOpenOutcome outcome = service.openSession(new SessionRequest("policy-s1", "dev-1", "operator@x",
+                "support", Set.of(RemoteSessionCapability.VIEW_ONLY)), peer, TENANT, "Operator X");
+
+        assertTrue(outcome.opened());
+        assertEquals(1, observer.sent.size());
+        assertEquals("{\"schemaVersion\":\"remote-view-session-policy-envelope-v1\"}",
+                observer.sent.get(0).getConsentPrompt().getSessionPolicyEnvelope().getCanonicalJson());
+        RemoteBridgeSession session = store.bySessionId("policy-s1").orElseThrow();
+        assertEquals(digest, session.policyEnvelopeDigest());
+        assertEquals("policy-key-1", session.policyEnvelopeKeyId());
+        assertTrue(audit.hasExact("POLICY_ENVELOPE:policy-key-1"));
+    }
+
     // --- device-key session attestation issuance (Faz 22.6 #548 step-5b) ------
 
     @Test
@@ -173,7 +308,7 @@ class RemoteBridgeOperatorServiceTest {
         ControlStreamRegistry registry = new ControlStreamRegistry();
         CapturingObserver observer = new CapturingObserver();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(observer));
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
                 assembler((sid, now) -> DuressSignal.NONE), broker(), registry, operatorAuditSink(), () -> NOW,
                 120_000L, new DeviceKeyChallengeStore(), new TpmDeviceKeySessionEvidenceStore(), true, 120_000L);
@@ -196,7 +331,7 @@ class RemoteBridgeOperatorServiceTest {
         CapturingObserver observer = new CapturingObserver();
         RecordingAuditSink audit = new RecordingAuditSink();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(observer));
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
         DeviceKeyChallengeStore challengeStore = new DeviceKeyChallengeStore();
         TpmDeviceKeySessionEvidenceStore evidenceStore = new TpmDeviceKeySessionEvidenceStore();
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
@@ -223,13 +358,49 @@ class RemoteBridgeOperatorServiceTest {
     }
 
     @Test
+    void deviceKeyChallengeDiagnosticsDoNotPoisonCleanDuressRecording() {
+        RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+        ControlStreamRegistry registry = new ControlStreamRegistry();
+        CapturingObserver observer = new CapturingObserver();
+        PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
+        SessionDuressSignalStore duressStore = new SessionDuressSignalStore(120_000L);
+        LatchingNonBlankAuditSink audit = new LatchingNonBlankAuditSink();
+        RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
+                new TrustEvidenceAssembler(emptyLedger(), OwnerTokenGate.DENY_ALL, duressStore),
+                broker(), registry, audit, () -> NOW, 120_000L, duressStore,
+                new DeviceKeyChallengeStore(), new TpmDeviceKeySessionEvidenceStore(), true, 120_000L);
+
+        SessionOpenOutcome open = service.openSession(
+                new SessionRequest("s1", "dev-1", "operator@x", "remote support",
+                        Set.of(RemoteSessionCapability.VIEW_ONLY)), peer, TENANT, "Operator X");
+        RemoteBridgeSession session = store.bySessionId("s1").orElseThrow();
+        session.transition(Event.CONSENT_GRANTED);
+        session.grantConsent(true, NOW + 300_000L);
+        session.transition(Event.ACTIVATE);
+
+        SessionDuressSignalOutcome signal =
+                service.recordDuressSignal("s1", "operator@x", DuressSignal.NONE);
+
+        assertTrue(open.opened());
+        assertTrue(signal.accepted(),
+                "device-key diagnostic audit must not latch the durable recorder before duress NONE is recorded");
+        assertFalse(signal.terminal());
+        assertTrue(audit.hasEventPrefix("DEVICE_KEY_CHALLENGE_ISSUED:"));
+        assertTrue(audit.hasEventPrefix("DEVICE_KEY_CHALLENGE_SENT:"));
+        assertTrue(audit.hasEventPrefix("OPERATOR_DURESS_SIGNAL:NONE"));
+        assertTrue(audit.allContentHashesLookSha256());
+        assertFalse(audit.broken);
+    }
+
+    @Test
     void aDeviceKeyChallengeThatCannotBeDeliveredKillsAndEvictsTheSession() {
         RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
         ControlStreamRegistry registry = new ControlStreamRegistry();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
         // a registered-but-dead stream: isConnected passes the pre-guard, but the challenge send fails →
         // kill + evict + reject, exactly like an undelivered consent prompt (no orphan CONSENT_PENDING session)
-        registry.register(peer, new ControlStreamHandle(throwingObserver()));
+        registerHelloReady(registry, peer, new ControlStreamHandle(throwingObserver()));
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
                 assembler((sid, now) -> DuressSignal.NONE), broker(), registry, operatorAuditSink(), () -> NOW,
                 120_000L, new DeviceKeyChallengeStore(), new TpmDeviceKeySessionEvidenceStore(), true, 120_000L);
@@ -249,7 +420,7 @@ class RemoteBridgeOperatorServiceTest {
         ControlStreamRegistry registry = new ControlStreamRegistry();
         CapturingObserver observer = new CapturingObserver();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(observer));
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
         // the 7-arg ctor = device-key issuance DISABLED (the non-REAL default): no challenge is emitted
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
                 assembler((sid, now) -> DuressSignal.NONE), broker(), registry, operatorAuditSink(), () -> NOW,
@@ -274,7 +445,7 @@ class RemoteBridgeOperatorServiceTest {
         RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
         ControlStreamRegistry registry = new ControlStreamRegistry();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(new CapturingObserver()));
+        registerHelloReady(registry, peer, new ControlStreamHandle(new CapturingObserver()));
         DeviceKeyChallengeStore challengeStore = new DeviceKeyChallengeStore();
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
                 assembler((sid, now) -> DuressSignal.NONE), broker(), registry, operatorAuditSink(), () -> NOW,
@@ -340,20 +511,21 @@ class RemoteBridgeOperatorServiceTest {
         RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
         ControlStreamRegistry registry = new ControlStreamRegistry();
         CapturingObserver observer = new CapturingObserver();
-        registry.register(new PeerIdentity("peer-1", Optional.of("dev-1"), List.of()),
-                new ControlStreamHandle(observer));
+        PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
         activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
-        List<AuditEvent> deviceTrustAudits = new ArrayList<>();
+        LatchingNonBlankAuditSink deviceTrustAudits = new LatchingNonBlankAuditSink();
 
         // the UNWIRED duress source (AMBIGUOUS) → the broker kills regardless of capability
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
-                assembler(TrustEvidenceAssembler.DuressSignalSource.AMBIGUOUS_UNTIL_WIRED), broker(), registry, deviceTrustAudits::add,
+                assembler(TrustEvidenceAssembler.DuressSignalSource.AMBIGUOUS_UNTIL_WIRED), broker(), registry,
+                deviceTrustAudits,
                 () -> NOW, 120_000L);
 
         OperatorOutcome outcome = service.handleOperationRequest(
                 new OperationRequest("s1", "op-1", RemoteOperation.SCREEN_VIEW, null));
 
-        Optional<AuditEvent> deviceDecisionAudit = deviceTrustAudits.stream()
+        Optional<AuditEvent> deviceDecisionAudit = deviceTrustAudits.events.stream()
                 .filter(event -> event.eventType().startsWith("DEVICE_TRUST_DECISION:"))
                 .findFirst();
         assertTrue(deviceDecisionAudit.isPresent(),
@@ -363,6 +535,8 @@ class RemoteBridgeOperatorServiceTest {
         assertTrue(deviceDecisionAudit.orElseThrow().eventType().contains("basis=NONE"));
         assertTrue(deviceDecisionAudit.orElseThrow().eventType().contains("effective_trusted=false"));
         assertTrue(deviceDecisionAudit.orElseThrow().eventType().contains("reason=device-trust-not-configured"));
+        assertTrue(deviceTrustAudits.allContentHashesLookSha256());
+        assertFalse(deviceTrustAudits.broken);
         assertEquals(Kind.KILL, outcome.brokerOutcome().kind());
         assertFalse(outcome.transportPushed());
         assertTrue(observer.sent.stream().anyMatch(Envelope::hasKill), "a KILL must be pushed on CONTROL");
@@ -371,12 +545,63 @@ class RemoteBridgeOperatorServiceTest {
     }
 
     @Test
+    void aSessionBackedCleanDuressSignalLetsTheBrokerReachNormalPolicy() {
+        RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+        ControlStreamRegistry registry = new ControlStreamRegistry();
+        CapturingObserver observer = new CapturingObserver();
+        PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
+        activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
+        SessionDuressSignalStore duressStore = new SessionDuressSignalStore(120_000L);
+        RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
+                new TrustEvidenceAssembler(emptyLedger(), OwnerTokenGate.DENY_ALL, duressStore),
+                broker(), registry, operatorAuditSink(), () -> NOW, 120_000L, duressStore,
+                null, null, false, 0L);
+
+        SessionDuressSignalOutcome signal = service.recordDuressSignal("s1", "operator@x", DuressSignal.NONE);
+        OperatorOutcome outcome = service.handleOperationRequest(
+                new OperationRequest("s1", "op-1", RemoteOperation.SCREEN_VIEW, null));
+
+        assertTrue(signal.accepted());
+        assertFalse(signal.terminal());
+        assertEquals(Kind.DENY, outcome.brokerOutcome().kind(),
+                "fresh NONE should avoid KILL; DENY_ALL then denies on the normal capability gate");
+        assertFalse(observer.completed, "a normal policy DENY must not kill the control stream");
+    }
+
+    @Test
+    void aPositiveSessionBackedDuressSignalKillsImmediatelyAndEvicts() {
+        RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+        ControlStreamRegistry registry = new ControlStreamRegistry();
+        CapturingObserver observer = new CapturingObserver();
+        PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
+        activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
+        SessionDuressSignalStore duressStore = new SessionDuressSignalStore(120_000L);
+        RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
+                new TrustEvidenceAssembler(emptyLedger(), OwnerTokenGate.DENY_ALL, duressStore),
+                broker(), registry, operatorAuditSink(), () -> NOW, 120_000L, duressStore,
+                null, null, false, 0L);
+
+        SessionDuressSignalOutcome signal =
+                service.recordDuressSignal("s1", "operator@x", DuressSignal.PANIC_SIGNAL);
+
+        assertTrue(signal.accepted());
+        assertTrue(signal.terminal());
+        assertTrue(observer.sent.stream().anyMatch(Envelope::hasKill));
+        assertTrue(observer.completed);
+        assertTrue(store.bySessionId("s1").isEmpty());
+        assertEquals(DuressSignal.AMBIGUOUS, duressStore.classify("s1", NOW),
+                "terminal cleanup must not leave a reusable session id with stale duress state");
+    }
+
+    @Test
     void aCleanDuressWithNoGrantedCapabilityIsDeniedAndFreesThePeerSlot() {
         RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
         ControlStreamRegistry registry = new ControlStreamRegistry();
         CapturingObserver observer = new CapturingObserver();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(observer));
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
         RemoteBridgeSession deniedSession = activeSession(store, "s1", "peer-1",
                 Set.of(RemoteSessionCapability.VIEW_ONLY));
 
@@ -409,8 +634,10 @@ class RemoteBridgeOperatorServiceTest {
         ControlStreamRegistry registry = new ControlStreamRegistry();
         CapturingObserver observer = new CapturingObserver();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(observer));
-        activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
+        RemoteBridgeSession session =
+                activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
+        observer.monitoredSession = session;
         List<AuditEvent> closeAudits = new ArrayList<>();
 
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
@@ -427,6 +654,7 @@ class RemoteBridgeOperatorServiceTest {
         SessionCloseOutcome close = service.closeSession("s1", "operator@x");
 
         assertTrue(close.accepted());
+        assertTrue(close.controlKillDelivered(), "the connected endpoint must acknowledge CONTROL KILL delivery");
         assertTrue(store.bySessionId("s1").isEmpty(), "the closed session must be evicted");
         assertEquals(1, closeAudits.size(), "close must be durably audited before evicting");
         assertEquals("s1", closeAudits.get(0).sessionId());
@@ -436,6 +664,18 @@ class RemoteBridgeOperatorServiceTest {
                 "close audit contentHash must remain wire-compatible SHA-256 hex");
         assertFalse(closeAudits.get(0).contentHash().contains("operator@x"),
                 "the operator subject must not be written raw into the close audit event");
+        assertTrue(observer.sent.stream().anyMatch(envelope -> envelope.hasKill()
+                        && "s1".equals(envelope.getKill().getSessionId())
+                        && "OPERATOR_CLOSE".equals(envelope.getKill().getKillReason())),
+                "an accepted close must push a session-scoped KILL to stop endpoint capture");
+        assertFalse(observer.sessionMonitorHeldOnWrite,
+                "CONTROL KILL must run outside the session monitor to preserve terminal lock ordering");
+        assertFalse(registry.isConnected("peer-1"),
+                "killPeer must remove the old control stream before a replacement session can start");
+
+        // A killed CONTROL stream reconnects before the next attended session. Model that real transport lifecycle
+        // explicitly rather than reusing the terminated observer as if it were still connected.
+        registerHelloReady(registry, peer, new ControlStreamHandle(new CapturingObserver()));
 
         SessionOpenOutcome reopened = service.openSession(
                 new SessionRequest("s2", "dev-1", "operator@x", "retry support",
@@ -446,11 +686,150 @@ class RemoteBridgeOperatorServiceTest {
     }
 
     @Test
+    void configuredOperatorCloseStaysBoundToExactControlStreamUntilBrokerAcceptsAgentAck() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            AtomicLong now = new AtomicLong(NOW);
+            List<AuditEvent> durableAudits = new CopyOnWriteArrayList<>();
+            List<AuditEvent> inboundAudits = new CopyOnWriteArrayList<>();
+            RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+            ControlStreamRegistry registry = new ControlStreamRegistry(
+                    scheduler, durableAudits::add, now::get, 5_000L, 30_000L);
+            CapturingObserver observer = new CapturingObserver();
+            PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
+            ControlStreamHandle handle = new ControlStreamHandle(observer);
+            registerHelloReady(registry, peer, handle);
+            activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
+
+            RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
+                    assembler((sid, at) -> DuressSignal.NONE), broker(), registry, durableAudits::add,
+                    now::get, 120_000L);
+            BrokerControlPlane controlPlane = new BrokerControlPlane(emptyLedger(), store,
+                    inboundAudits::add, now::get, new RemoteBridgeAgentErrorLedger(0),
+                    new DeviceKeyChallengeStore(), new TpmDeviceKeySessionEvidenceStore());
+            controlPlane.configureControlStreamRegistry(registry);
+
+            SessionCloseOutcome close = service.closeSession("s1", "operator@x");
+
+            assertTrue(close.accepted());
+            assertTrue(close.controlKillDelivered());
+            assertFalse(registry.isConnected("peer-1"),
+                    "the exact stream is physically open for ACK but quarantined from new authority");
+            assertFalse(observer.completed);
+            assertEquals(List.of("SESSION_CLOSE:OPERATOR"),
+                    durableAudits.stream().map(AuditEvent::eventType).toList());
+
+            SessionOpenOutcome blockedDuringAck = service.openSession(
+                    new SessionRequest("s2", "dev-1", "operator@x", "retry support",
+                            Set.of(RemoteSessionCapability.VIEW_ONLY)),
+                    peer, TENANT, "Operator X");
+            assertFalse(blockedDuringAck.opened());
+            assertEquals("peer-not-connected", blockedDuringAck.rejectReason());
+            assertTrue(store.bySessionId("s2").isEmpty(),
+                    "a quarantined old handle cannot leave a new ghost session behind");
+
+            now.set(NOW + 10L);
+            controlPlane.onAuditEvent(peer, killAppliedAck("s1", NOW + 5L));
+
+            assertFalse(registry.isConnected("peer-1"));
+            assertTrue(observer.completed);
+            assertEquals(List.of("SESSION_CLOSE:OPERATOR", "SESSION_CLOSE:AGENT_KILL_APPLIED"),
+                    durableAudits.stream().map(AuditEvent::eventType).toList());
+            assertTrue(inboundAudits.stream().anyMatch(event ->
+                    event.eventType().equals("AGENT:" + ControlStreamRegistry.EVENT_AGENT_KILL_APPLIED)));
+
+            controlPlane.onAuditEvent(peer, killAppliedAck("s1", NOW + 6L));
+            assertEquals(2, durableAudits.size(), "a duplicate/replayed ACK cannot append another durable marker");
+            assertEquals(List.of("AGENT:" + ControlStreamRegistry.EVENT_AGENT_KILL_APPLIED,
+                            "AGENT_KILL_ACK_REFUSED:refused_no_pending"),
+                    inboundAudits.stream().map(AuditEvent::eventType).toList());
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void ackWindowStartsAtActualKillDispatchAfterSlowDurableCloseAudit() {
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+        try {
+            AtomicLong now = new AtomicLong(NOW);
+            List<AuditEvent> durableAudits = new CopyOnWriteArrayList<>();
+            RemoteBridgeAuditSink slowCloseAudit = event -> {
+                durableAudits.add(event);
+                if (event.eventType().equals("SESSION_CLOSE:OPERATOR")) {
+                    now.addAndGet(10_000L);
+                }
+            };
+            RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+            ControlStreamRegistry registry = new ControlStreamRegistry(
+                    scheduler, slowCloseAudit, now::get, 5_000L, 30_000L);
+            CapturingObserver observer = new CapturingObserver();
+            PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
+            registerHelloReady(registry, peer, new ControlStreamHandle(observer));
+            activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
+            RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
+                    assembler((sid, at) -> DuressSignal.NONE), broker(), registry, slowCloseAudit,
+                    now::get, 120_000L);
+
+            SessionCloseOutcome close = service.closeSession("s1", "operator@x");
+
+            assertTrue(close.accepted());
+            assertTrue(close.controlKillDelivered());
+            Envelope kill = observer.sent.stream().filter(Envelope::hasKill).findFirst().orElseThrow();
+            assertEquals(NOW + 10_000L, kill.getKill().getIssuedAtEpochMillis(),
+                    "the ACK deadline starts after the slow durable close write, at real dispatch");
+            now.addAndGet(2L);
+            assertEquals(ControlStreamRegistry.OperatorKillAckResult.ACKNOWLEDGED,
+                    registry.acceptOperatorKillAcknowledgement(
+                            peer, killAppliedAck("s1", NOW + 10_001L), now.get()));
+            assertEquals(List.of("SESSION_CLOSE:OPERATOR", "SESSION_CLOSE:AGENT_KILL_APPLIED"),
+                    durableAudits.stream().map(AuditEvent::eventType).toList());
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentExplicitCloseHasOneOwnerOneAuditAndOneControlKill() throws Exception {
+        RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+        ControlStreamRegistry registry = new ControlStreamRegistry();
+        CapturingObserver observer = new CapturingObserver();
+        PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
+        activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
+        observer.killEntered = new CountDownLatch(1);
+        observer.releaseKill = new CountDownLatch(1);
+        List<AuditEvent> audits = new CopyOnWriteArrayList<>();
+        RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
+                assembler((sid, now) -> DuressSignal.NONE), broker(), registry, audits::add,
+                () -> NOW, 120_000L);
+        AtomicReference<SessionCloseOutcome> first = new AtomicReference<>();
+
+        Thread owner = Thread.ofPlatform().start(() -> first.set(service.closeSession("s1", "operator@x")));
+        assertTrue(observer.killEntered.await(2, TimeUnit.SECONDS));
+
+        SessionCloseOutcome duplicate = service.closeSession("s1", "operator@x");
+        assertFalse(duplicate.accepted());
+        assertEquals("session-close-refused", duplicate.rejectReason());
+        assertEquals(List.of("SESSION_CLOSE:OPERATOR"), audits.stream().map(AuditEvent::eventType).toList());
+
+        observer.releaseKill.countDown();
+        owner.join(2_000);
+
+        assertFalse(owner.isAlive());
+        assertTrue(first.get().accepted());
+        assertTrue(first.get().controlKillDelivered());
+        assertEquals(1, observer.sent.stream().filter(Envelope::hasKill).count());
+        assertEquals(List.of("SESSION_CLOSE:OPERATOR"), audits.stream().map(AuditEvent::eventType).toList());
+        assertTrue(store.bySessionId("s1").isEmpty());
+    }
+
+    @Test
     void explicitCloseFailsClosedWhenAuditWriteFailsAndKeepsThePeerSlot() {
         RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
         ControlStreamRegistry registry = new ControlStreamRegistry();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(new CapturingObserver()));
+        registerHelloReady(registry, peer, new ControlStreamHandle(new CapturingObserver()));
         activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
         RemoteBridgeAuditSink throwingAudit = event -> {
             throw new RuntimeException("durable audit unavailable");
@@ -467,6 +846,8 @@ class RemoteBridgeOperatorServiceTest {
         assertTrue(store.bySessionId("s1").isPresent(), "a failed close audit must not evict the live session");
         assertFalse(store.bySessionId("s1").orElseThrow().isTerminal(),
                 "a failed close audit must leave the session non-terminal");
+        assertTrue(registry.isConnected("peer-1"),
+                "a failed durable close must not send KILL or tear down the live control stream");
 
         SessionOpenOutcome blocked = service.openSession(
                 new SessionRequest("s2", "dev-1", "operator@x", "retry support",
@@ -477,11 +858,32 @@ class RemoteBridgeOperatorServiceTest {
     }
 
     @Test
+    void explicitCloseWithoutALiveControlStreamIsClosedButAuditsUndeliveredKill() {
+        RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
+        ControlStreamRegistry registry = new ControlStreamRegistry();
+        activeSession(store, "s1", "peer-1", Set.of(RemoteSessionCapability.VIEW_ONLY));
+        List<AuditEvent> audits = new ArrayList<>();
+        RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
+                assembler((sid, now) -> DuressSignal.NONE), broker(), registry, audits::add,
+                () -> NOW, 120_000L);
+
+        SessionCloseOutcome close = service.closeSession("s1", "operator@x");
+
+        assertTrue(close.accepted(), "the broker must terminalize a session whose endpoint is already unreachable");
+        assertFalse(close.controlKillDelivered(), "the outcome must not claim a CONTROL delivery without a stream");
+        assertTrue(store.bySessionId("s1").isEmpty());
+        assertEquals(List.of("SESSION_CLOSE:OPERATOR", "SESSION_CLOSE:CONTROL_KILL_NOT_DELIVERED"),
+                audits.stream().map(AuditEvent::eventType).toList());
+        assertEquals(64, audits.get(1).contentHash().length(),
+                "the undelivered-kill diagnostic must use a wire-compatible SHA-256 content hash");
+    }
+
+    @Test
     void explicitCloseRejectsWithoutAuditWhenTheSessionIsNotCloseable() {
         RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
         ControlStreamRegistry registry = new ControlStreamRegistry();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(new CapturingObserver()));
+        registerHelloReady(registry, peer, new ControlStreamHandle(new CapturingObserver()));
         store.open(new SessionRequest("s1", "dev-1", "operator@x", "support",
                         Set.of(RemoteSessionCapability.VIEW_ONLY)),
                 peer, TENANT, "Operator X", NOW + 60_000L, NOW);
@@ -507,7 +909,7 @@ class RemoteBridgeOperatorServiceTest {
         ControlStreamRegistry registry = new ControlStreamRegistry();
         CapturingObserver observer = new CapturingObserver();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(observer));
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
                 assembler((sid, now) -> DuressSignal.NONE), broker(), registry, operatorAuditSink(), () -> NOW, 120_000L);
 
@@ -561,7 +963,7 @@ class RemoteBridgeOperatorServiceTest {
         ControlStreamRegistry registry = new ControlStreamRegistry();
         CapturingObserver observer = new CapturingObserver();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(observer));
+        registerHelloReady(registry, peer, new ControlStreamHandle(observer));
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
                 assembler((sid, now) -> DuressSignal.NONE), broker(), registry, operatorAuditSink(), () -> NOW, 120_000L);
 
@@ -581,7 +983,7 @@ class RemoteBridgeOperatorServiceTest {
         RemoteBridgeSessionStore store = new RemoteBridgeSessionStore();
         ControlStreamRegistry registry = new ControlStreamRegistry();
         PeerIdentity peer = new PeerIdentity("peer-1", Optional.of("dev-1"), List.of());
-        registry.register(peer, new ControlStreamHandle(new CapturingObserver()));
+        registerHelloReady(registry, peer, new ControlStreamHandle(new CapturingObserver()));
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(store,
                 assembler((sid, now) -> DuressSignal.NONE), broker(), registry, operatorAuditSink(), () -> NOW, 120_000L);
 

@@ -38,7 +38,7 @@ public final class RemoteBridgeSession {
     private final long sessionStartEpochMillis;
     private final AtomicLong seq = new AtomicLong(1L);
 
-    private State state;
+    private volatile State state;
     private ConsentLease lease = ConsentLease.NONE;
     // operator step-up freshness/strength (Faz 22.6 D step-up wiring) — default fail-closed weakest until the
     // operator transport records a VERIFIED step-up (slice-4c). Restart drops it (fail-closed, session-scoped).
@@ -54,6 +54,10 @@ public final class RemoteBridgeSession {
     // equals this. Null until openSession issues one; a stale in-flight writer for a prior incarnation therefore
     // cannot mint authority for a reused-id session even if it races past the eviction. Restart drops it.
     private String deviceKeyChallengeId = null;
+    // Faz 23 #838: immutable lineage for this session incarnation. Bound once
+    // before consent prompt delivery; later permit minting consumes the digest.
+    private String policyEnvelopeDigest = null;
+    private String policyEnvelopeKeyId = null;
 
     RemoteBridgeSession(String sessionId,
                         String transportPeerKey,
@@ -212,6 +216,23 @@ public final class RemoteBridgeSession {
         return deviceKeyChallengeId;
     }
 
+    public synchronized void bindPolicyEnvelope(String envelopeDigest, String keyId) {
+        if (policyEnvelopeDigest != null || envelopeDigest == null || envelopeDigest.isBlank()
+                || keyId == null || keyId.isBlank()) {
+            throw new IllegalStateException("session policy envelope can be bound exactly once");
+        }
+        policyEnvelopeDigest = envelopeDigest;
+        policyEnvelopeKeyId = keyId;
+    }
+
+    public synchronized String policyEnvelopeDigest() {
+        return policyEnvelopeDigest;
+    }
+
+    public synchronized String policyEnvelopeKeyId() {
+        return policyEnvelopeKeyId;
+    }
+
     public String operatorSubject() {
         return operatorSubject;
     }
@@ -241,7 +262,12 @@ public final class RemoteBridgeSession {
         return sessionStartEpochMillis;
     }
 
-    public synchronized boolean isTerminal() {
+    /**
+     * Lock-free lifecycle snapshot for registry/store coordination. Transitions publish through the volatile
+     * state field under this session's monitor; callers that only need terminality must not acquire that monitor
+     * while holding a registry lock, which would invert the close path's session -> registry order.
+     */
+    public boolean isTerminal() {
         return state.isTerminal();
     }
 }

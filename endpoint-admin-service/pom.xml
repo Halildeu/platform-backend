@@ -18,6 +18,9 @@
     <description>Endpoint agent administration microservice</description>
 
     <properties>
+        <!-- Docker Engine 29 (GitHub ubuntu-latest) rejects API < 1.40; Testcontainers
+             < 1.21.4 negotiates 1.32 -> "Could not find a valid Docker environment". -->
+        <testcontainers.version>1.21.4</testcontainers.version>
         <java.version>21</java.version>
         <spring-cloud.version>2025.0.1</spring-cloud.version>
         <flyway.version>11.7.2</flyway.version>
@@ -113,6 +116,14 @@
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
         </dependency>
+        <!-- Faz 23 #838: RFC 8785 JSON Canonicalization Scheme. Policy,
+             localization, legal-evidence and signed-envelope digests must be
+             byte-identical in Java, Go, JavaScript and the GitOps verifier. -->
+        <dependency>
+            <groupId>io.github.erdtman</groupId>
+            <artifactId>java-json-canonicalization</artifactId>
+            <version>1.1</version>
+        </dependency>
         <!-- BE-023 (Codex 019e6bbf iter-2): maven-artifact ComparableVersion
              for EXACT / MINIMUM / RANGE version comparison in the compliance
              evaluator. Windows / WinGet version strings are not reliably
@@ -149,19 +160,19 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers</artifactId>
-            <version>1.20.4</version>
+            <version>1.21.4</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>junit-jupiter</artifactId>
-            <version>1.20.4</version>
+            <version>1.21.4</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>postgresql</artifactId>
-            <version>1.20.4</version>
+            <version>1.21.4</version>
             <scope>test</scope>
         </dependency>
         <!-- Faz 22.3 (Codex 019e692b): BouncyCastle for programmatic X.509

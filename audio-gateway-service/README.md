@@ -41,14 +41,67 @@ Mobile/Web hiçbir zaman platform-ai'a doğrudan bağlanmaz (Codex/Mavis RED).
 |---|---|
 | **PR-gw-01B** | REST chunk admission (`POST /chunks`, 256 KB whitelist, 413/429/503, dispatcher mock) |
 | **PR-gw-01C** | Redis Streams producer (bucketed 32-partition + consumer group `live-stt-v1`) |
-| **PR-gw-01D** | WebSocket stream (binary + JSON metadata + close handshake) |
+| **PR-gw-01D / #184** | Authenticated WebSocket audio proxy + live-stt partial/final event relay |
+
+## Direct-STT PCM16 aggregation (#231)
+
+When Direct-STT is enabled, accepted PCM16 recorder chunks keep the existing admission,
+idempotency, Redis metadata, and audit contracts, but are no longer forwarded to Whisper
+one request per chunk. The gateway holds a bounded, session-scoped, memory-only window and
+forwards one canonical WAV per configured window. A first successful session finish flushes
+the remaining short tail exactly once.
+
+- Default window: 5 seconds; validated range: 5–30 seconds.
+- Default buffered-session bound: 64.
+- Raw PCM is never written to Redis or disk and is cleared after window/finish/shutdown.
+- A shutdown does not start new STT HTTP work. Any unfinished tail is discarded with
+  `aggregation_shutdown_discarded_sessions` / `aggregation_shutdown_discarded_bytes`
+  metrics and a WARN log. Rollouts must drain/finish active sessions first.
+- Aggregate audit/transcript metadata carries `windowSeq`, first/last chunk sequence,
+  window time range, duration, and flush reason; legacy `chunkSeq` remains the last
+  chunk sequence for compatibility.
+- WAV/WEBM/MP3/M4A/OGG/FLAC retain the existing per-chunk path.
+- `max-in-flight` remains a safety bound, not a substitute for aggregation.
+- Production acceptance still requires the #231 multi-minute GPU saturation/RTF run.
 | **PR-gw-01E** | Contract hardening (client X-* strip code assert + PII guard + invalid transition matrix) |
+
+## Live WebSocket streaming (#184)
+
+The default-off WebSocket endpoint
+`/api/v1/audio-gateway/sessions/{sessionId}/stream` proxies a caller-owned PCM16
+session to live-stt `/ws/stream`. Desktop clients do not connect directly to
+platform-ai.
+
+- JWT `companyId` and `userId` must own the active session.
+- Session audio must be PCM16, 16 kHz, mono.
+- Each binary frame carries protocol version, contiguous `chunkSeq`, capture
+  timestamp, unsigned 16-bit payload length, and little-endian PCM16.
+- The registry keeps reconnect-stable `lastRelayedLiveSeq` separately from durable
+  REST `lastAcceptedChunkSeq`. A REST-accepted sequence above the current live
+  watermark is relayed on its first WebSocket delivery and suppressed on repeat.
+  The gateway returns `{"type":"audio_ack","chunk_seq":N}` after an accepted frame
+  enters the upstream send path and also for a suppressed duplicate. Desktop keeps a
+  bounded, ordered copy of REST-accepted frames until this ACK arrives and replays only
+  unacknowledged frames after reconnect. This makes a lost ACK converge without a
+  second upstream delivery. If the client cannot retain the bounded replay window,
+  canonical REST recording remains authoritative and live delivery is reported as
+  degraded; later live frames are not allowed to conceal that loss. Gaps beyond the
+  durable REST baseline remain fail-closed.
+- Client text is fail-closed except for a bounded JSON object containing only
+  `{"type":"eof"}`. The gateway canonicalizes and relays EOF upstream, then keeps the
+  download leg open until live-stt `eof_ack`, `final`, and terminal `drained` events have
+  been relayed; missing `drained` is bounded by a configured timeout.
+- Gateway converts PCM16 to live-stt float32 in memory and relays upstream text
+  events, including partial/final/terminal events, unchanged.
+- Cross-host `wss` reuses the Direct-STT client certificate configuration.
+- Raw audio and transcript text are not persisted or logged by this bridge.
+- The feature remains disabled until the reviewed live-stt and desktop #184
+  companion slices are deployed and live acceptance is recorded.
 
 ## Non-goals (this slice)
 
 - ❌ REST chunk admission `POST /chunks` (PR-gw-01B)
 - ❌ Redis Streams full producer/consumer (PR-gw-01C + PR-queue-01)
-- ❌ WS chunk streaming binary protocol (PR-gw-01D)
 - ❌ Header spoof strip code assert + PII guard runtime assert (PR-gw-01E)
 - ❌ Real STT inference (PR-stt-02 + PR-stt-03 — cross-server platform-ai dedicated host)
 - ❌ Session durability across restart (in-memory only — Redis Streams PR-gw-01C)
@@ -72,7 +125,7 @@ Mobile/Web hiçbir zaman platform-ai'a doğrudan bağlanmaz (Codex/Mavis RED).
 | GET | `/api/v1/audio-gateway/sessions/{id}/status` | ✅ **PR-gw-01A/B-core LIVE** (real chunkCount + lastChunkSeq) |
 | POST | `/api/v1/audio-gateway/sessions/{id}/finish` | ✅ **PR-gw-01A LIVE** (idempotent) |
 | POST | `/api/v1/audio-gateway/sessions/{id}/chunks` | ✅ **PR-gw-01B-core LIVE** (binary body + X-Audio-* + STREAMING state) |
-| WS | `/api/v1/audio-gateway/sessions/{id}/stream` | ⏳ planned (PR-gw-01D) |
+| WS | `/api/v1/audio-gateway/sessions/{id}/stream` | Implemented, default-off (#184) |
 
 ## Config (env override)
 
@@ -82,11 +135,19 @@ Mobile/Web hiçbir zaman platform-ai'a doğrudan bağlanmaz (Codex/Mavis RED).
 | `AUDIO_GATEWAY_DISPATCHER_MODE` | `noop` (PR-gw-01C: `redis`) |
 | `AUDIO_GATEWAY_DISPATCHER_QUEUE_FULL_RETRY_AFTER_SECONDS` | `5` |
 | `AUDIO_GATEWAY_DISPATCHER_UNAVAILABLE_RETRY_AFTER_SECONDS` | `30` |
+| `AUDIO_GATEWAY_DIRECT_STT_STREAM_MAX_TERMINAL_CONTROL_BYTES` | `64` |
+| `AUDIO_GATEWAY_DIRECT_STT_STREAM_TERMINAL_DRAIN_TIMEOUT_MS` | `10000` (hard max `60000`) |
 | `AUDIO_GATEWAY_BOUNDS_MAX_CHUNK_BYTES` | `262144` (256 KB) — **ADR-0031 update** |
 | `AUDIO_GATEWAY_BOUNDS_MAX_BUFFERED_SECONDS` | `30` |
 | `AUDIO_GATEWAY_BOUNDS_MAX_SESSION_MINUTES` | `60` — **ADR-0031 update** |
 | `AUDIO_GATEWAY_BOUNDS_ADMISSION_QUEUE_CAPACITY` | `1000` |
 | `AUDIO_GATEWAY_BOUNDS_MAX_ACTIVE_SESSIONS` | `1000` |
+| `AUDIO_GATEWAY_DIRECT_STT_AGGREGATION_ENABLED` | `true` when Direct-STT is enabled |
+| `AUDIO_GATEWAY_DIRECT_STT_AGGREGATION_WINDOW_SECONDS` | `5` (validated `5..30`) |
+| `AUDIO_GATEWAY_DIRECT_STT_AGGREGATION_MAX_BUFFERED_SESSIONS` | `64` |
+| `AUDIO_GATEWAY_DIRECT_STT_STREAMING_ENABLED` | `false` |
+| `AUDIO_GATEWAY_DIRECT_STT_STREAM_URL` | empty; required when enabled |
+| `AUDIO_GATEWAY_DIRECT_STT_STREAM_MAX_FRAME_BYTES` | `65535` |
 | `AUDIO_GATEWAY_JWT_TENANT_CLAIM` | `companyId` |
 | `AUDIO_GATEWAY_JWT_USER_CLAIM` | `userId` |
 | `AUDIO_GATEWAY_IDEMPOTENCY_HEADER_NAME` | `Idempotency-Key` |

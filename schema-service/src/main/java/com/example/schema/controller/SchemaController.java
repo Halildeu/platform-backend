@@ -1,5 +1,6 @@
 package com.example.schema.controller;
 
+import com.example.schema.catalog.CatalogSourceRegistry;
 import com.example.schema.model.Relationship;
 import com.example.schema.model.ReportingContractSnapshot;
 import com.example.schema.model.SchemaSnapshot;
@@ -22,6 +23,7 @@ import org.springframework.web.bind.annotation.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.Locale;
 
 @RestController
 @RequestMapping("/api/v1/schema")
@@ -37,6 +39,7 @@ public class SchemaController {
     private final SchemaDriftService driftService;
     private final QuerySuggestionService querySuggestionService;
     private final ReportingContractService reportingContractService;
+    private final CatalogSourceRegistry sources;
 
     @Value("${schema.default-schema:workcube_mikrolink}")
     private String defaultSchema;
@@ -54,7 +57,8 @@ public class SchemaController {
                             SchemaHealthService healthService,
                             SchemaDriftService driftService,
                             QuerySuggestionService querySuggestionService,
-                            ReportingContractService reportingContractService) {
+                            ReportingContractService reportingContractService,
+                            CatalogSourceRegistry sources) {
         this.extractService = extractService;
         this.snapshotService = snapshotService;
         this.lookupService = lookupService;
@@ -63,6 +67,7 @@ public class SchemaController {
         this.driftService = driftService;
         this.querySuggestionService = querySuggestionService;
         this.reportingContractService = reportingContractService;
+        this.sources = sources;
     }
 
     /**
@@ -87,6 +92,7 @@ public class SchemaController {
     @GetMapping("/snapshot")
     public ResponseEntity<SchemaSnapshot> getSnapshot(
             @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source,
             @RequestHeader(value = INTERNAL_API_KEY_HEADER, required = false) String providedKey,
             @AuthenticationPrincipal Jwt jwt) {
 
@@ -101,11 +107,45 @@ public class SchemaController {
             return ResponseEntity.status(401).build();
         }
 
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
+        // Resolve the effective schema here, not inside the reader: the cache
+        // key, the log line and any error must carry the real owner. Passing
+        // null through cached an Oracle snapshot under 'ifs|null' and made the
+        // failure surface as schema 'null' (measured live).
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
         return ResponseEntity.ok()
             .cacheControl(CacheControl.maxAge(cacheTtlMinutes, TimeUnit.MINUTES))
             .body(snapshot);
+    }
+
+    /**
+     * Every catalog source this deployment can read, for the source picker.
+     *
+     * <p>A single-source deployment answers with just the primary entry, so the
+     * UI can render the picker identically whether or not a second ERP is wired.
+     */
+    @GetMapping("/sources")
+    public ResponseEntity<List<Map<String, Object>>> listSources() {
+        return ResponseEntity.ok(sources.describe());
+    }
+
+    /**
+     * Every snapshot-backed endpoint goes through here so the Explorer's panels
+     * — table detail, column search, impact, domains, hubs, path, health,
+     * drift, suggestions — all read the source the user picked. Until
+     * gitops#3605 only {@code /snapshot} and {@code /schemas} honoured
+     * {@code source}; the rest built the primary (Workcube) snapshot, so an
+     * Explorer pointed at IFS would have shown Workcube's table detail under an
+     * IFS table's name. The effective schema is resolved here, before the
+     * cache, so the key, the log line and any error carry the real owner.
+     */
+    private SchemaSnapshot snapshotFor(String source, String schema) {
+        return snapshotService.buildSnapshot(source, targetSchema(source, schema));
+    }
+
+    private String targetSchema(String source, String schema) {
+        return (schema != null && !schema.isBlank())
+            ? schema
+            : sources.resolve(source).defaultSchema();
     }
 
     /**
@@ -167,9 +207,9 @@ public class SchemaController {
     @GetMapping("/tables/{tableName}")
     public ResponseEntity<Map<String, Object>> getTable(
             @PathVariable String tableName,
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
 
         TableInfo table = snapshot.tables().get(tableName);
         if (table == null) {
@@ -203,23 +243,23 @@ public class SchemaController {
     @GetMapping("/search/columns")
     public ResponseEntity<Map<String, Object>> searchColumns(
             @RequestParam String q,
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
-        String query = q.toUpperCase();
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
+        String query = q.toUpperCase(Locale.ROOT);
 
         Map<String, List<Map<String, Object>>> grouped = new LinkedHashMap<>();
 
         for (var entry : snapshot.tables().entrySet()) {
             for (var col : entry.getValue().columns()) {
-                if (col.name().toUpperCase().contains(query)) {
+                if (col.name().toUpperCase(Locale.ROOT).contains(query)) {
                     grouped.computeIfAbsent(col.name(), k -> new ArrayList<>())
-                        .add(Map.of(
+                        .add(labelled(Map.of(
                             "table", entry.getKey(),
                             "column", col.name(),
                             "type", col.dataType(),
                             "pk", col.pk()
-                        ));
+                        ), col));
                 }
             }
         }
@@ -249,9 +289,9 @@ public class SchemaController {
     public ResponseEntity<Map<String, Object>> getImpact(
             @PathVariable String tableName,
             @RequestParam(defaultValue = "2") int hops,
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
 
         if (!snapshot.tables().containsKey(tableName)) {
             return ResponseEntity.notFound().build();
@@ -291,9 +331,9 @@ public class SchemaController {
      */
     @GetMapping("/domains")
     public ResponseEntity<Map<String, Object>> getDomains(
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
 
         List<Map<String, Object>> domains = snapshot.domains().entrySet().stream()
             .sorted((a, b) -> b.getValue().size() - a.getValue().size())
@@ -315,9 +355,9 @@ public class SchemaController {
      */
     @GetMapping("/hubs")
     public ResponseEntity<List<SchemaSnapshot.HubTable>> getHubs(
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
         return ResponseEntity.ok(snapshot.analysis().hubTables());
     }
 
@@ -330,9 +370,9 @@ public class SchemaController {
             @RequestParam String from,
             @RequestParam String to,
             @RequestParam(defaultValue = "3") int limit,
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
 
         if (!snapshot.tables().containsKey(from)) {
             return ResponseEntity.badRequest().body(Map.of("error", "Table not found: " + from));
@@ -341,8 +381,9 @@ public class SchemaController {
             return ResponseEntity.badRequest().body(Map.of("error", "Table not found: " + to));
         }
 
-        var singlePath = pathFinderService.findPath(from, to, snapshot.relationships());
-        var paths = singlePath.hops() >= 0 ? List.of(singlePath) : List.<PathFinderService.PathResult>of();
+        // Every shortest join path, one per distinct edge sequence, best-confidence first
+        // (the first is the path findPath picks); `limit` was accepted but unused before.
+        var paths = pathFinderService.findAllPaths(from, to, snapshot.relationships(), Math.max(1, limit));
         return ResponseEntity.ok(Map.of(
             "from", from,
             "to", to,
@@ -356,9 +397,9 @@ public class SchemaController {
      */
     @GetMapping("/health-score")
     public ResponseEntity<SchemaHealthService.HealthReport> getHealthScore(
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
         return ResponseEntity.ok(healthService.evaluate(snapshot));
     }
 
@@ -367,10 +408,10 @@ public class SchemaController {
      */
     @GetMapping("/drift")
     public ResponseEntity<SchemaDriftService.DriftReport> getDrift(
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
-        return ResponseEntity.ok(driftService.computeDrift(snapshot, target));
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
+        return ResponseEntity.ok(driftService.computeDrift(snapshot, targetSchema(source, schema)));
     }
 
     /**
@@ -392,9 +433,9 @@ public class SchemaController {
     @GetMapping("/suggestions/{tableName}")
     public ResponseEntity<List<QuerySuggestionService.QuerySuggestion>> getQuerySuggestions(
             @PathVariable String tableName,
-            @RequestParam(required = false) String schema) {
-        String target = schema != null ? schema : defaultSchema;
-        SchemaSnapshot snapshot = snapshotService.buildSnapshot(target);
+            @RequestParam(required = false) String schema,
+            @RequestParam(required = false) String source) {
+        SchemaSnapshot snapshot = snapshotFor(source, schema);
         if (!snapshot.tables().containsKey(tableName)) {
             return ResponseEntity.notFound().build();
         }
@@ -428,7 +469,16 @@ public class SchemaController {
      * List all available schemas with table counts.
      */
     @GetMapping("/schemas")
-    public ResponseEntity<List<Map<String, Object>>> listSchemas() {
-        return ResponseEntity.ok(extractService.listSchemas());
+    public ResponseEntity<List<Map<String, Object>>> listSchemas(
+            @RequestParam(required = false) String source) {
+        return ResponseEntity.ok(sources.resolve(source).listSchemas());
+    }
+
+    /** gitops#3631: a source-provided label (IFS PROMPT=) rides along when present; Map.of cannot hold a null. */
+    private static Map<String, Object> labelled(Map<String, Object> base, com.example.schema.model.ColumnInfo col) {
+        if (col.label() == null) return base;
+        Map<String, Object> withLabel = new LinkedHashMap<>(base);
+        withLabel.put("label", col.label());
+        return withLabel;
     }
 }

@@ -2,11 +2,13 @@ package com.example.audiogateway.service;
 
 import com.example.audiogateway.config.AudioGatewayProperties;
 import com.example.audiogateway.dto.TranscriptResult;
+import com.example.common.meeting.events.SpeakerAttribution;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.redis.connection.RedisStreamCommands.XAddOptions;
 import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -37,9 +39,16 @@ public class RedisStreamDirectSttTranscriptResultSink implements DirectSttTransc
     }
 
     @Override
-    public void emit(final TranscriptResult result, final DirectSttTranscriptResultContext context) {
+    public String emit(final TranscriptResult result, final DirectSttTranscriptResultContext context) {
         final Map<String, String> fields = new LinkedHashMap<>();
-        fields.put("schemaVersion", SCHEMA_VERSION);
+        final SpeakerAttribution attribution = result.speakerAttribution();
+        fields.put("schemaVersion", attribution == null ? SCHEMA_VERSION : SpeakerAttribution.SCHEMA_V2);
+        if (attribution != null) {
+            final SpeakerAttribution validated = SpeakerAttribution.parse(attribution.encode(),
+                    SpeakerAttribution.scope(longOrEmpty(context.tenantId()), context.meetingId(),
+                            context.sessionId(), context.transportEpoch()), result.text(), context.audioDurationMs());
+            fields.put("speakerAttribution", validated.encode());
+        }
         fields.put("eventType", EVENT_TYPE_DIRECT_STT_TRANSCRIPT_RESULT);
         fields.put("sessionId", nullSafe(context.sessionId()));
         fields.put("tenantId", longOrEmpty(context.tenantId()));
@@ -48,6 +57,16 @@ public class RedisStreamDirectSttTranscriptResultSink implements DirectSttTransc
         fields.put("deviceId", nullSafe(context.deviceId()));
         fields.put("chunkSeq", Long.toString(context.chunkSeq()));
         fields.put("chunkStartedAtMs", Long.toString(context.chunkStartedAtMs()));
+        fields.put("windowSeq", Long.toString(context.windowSeq()));
+        // Ordering key: windowSeq restarts per sequence space, so a consumer that wants
+        // chronological order must sort on (transportEpoch, windowSeq), not windowSeq.
+        fields.put("transportEpoch", Long.toString(context.transportEpoch()));
+        fields.put("firstChunkSeq", Long.toString(context.firstChunkSeq()));
+        fields.put("lastChunkSeq", Long.toString(context.lastChunkSeq()));
+        fields.put("windowStartedAtMs", Long.toString(context.windowStartedAtMs()));
+        fields.put("windowEndedAtMs", Long.toString(context.windowEndedAtMs()));
+        fields.put("audioDurationMs", Integer.toString(context.audioDurationMs()));
+        fields.put("flushReason", nullSafe(context.flushReason()));
         fields.put("correlationId", nullSafe(context.correlationId()));
         fields.put("sha256", nullSafe(context.sha256()));
         fields.put("byteLength", Integer.toString(context.byteLength()));
@@ -64,20 +83,32 @@ public class RedisStreamDirectSttTranscriptResultSink implements DirectSttTransc
         fields.put("model", nullSafe(result.model()));
         fields.put("computeType", nullSafe(result.computeType()));
         fields.put("device", nullSafe(result.device()));
-        // Segment JSON intentionally stays out of the stream for the first #182 handoff:
-        // it carries transcript content plus per-word timing and can be added later under
-        // an explicit schema bump if downstream assembly needs that fidelity.
-        fields.put("status", "DRAFT");
+        // v2 adds only bounded anonymous attribution and offsets, not raw provider JSON.
+        final DirectSttTranscriptResultContext.Assembly assembly = context.assembly();
+        // A raw committed chunk stays DRAFT. An assembled line is a distinct status so a
+        // client can render the readable line without also rendering the fragments it
+        // was folded from — both remain on the stream, nothing is replaced.
+        fields.put("status", assembly == null ? "DRAFT" : "UTTERANCE");
+        if (assembly != null) {
+            fields.put("assemblyReason", nullSafe(assembly.reason()));
+            fields.put("sourceEventIds", String.join(",", assembly.sourceEventIds()));
+        }
         fields.put("receivedAtMs", Long.toString(System.currentTimeMillis()));
 
         final MapRecord<String, String, String> record =
                 StreamRecords.mapBacked(fields).withStreamKey(cfg.getStreamKey());
+        final RecordId recordId;
         if (cfg.getMaxLen() > 0) {
-            redis.opsForStream().add(record,
+            recordId = redis.opsForStream().add(record,
                     XAddOptions.maxlen(cfg.getMaxLen()).approximateTrimming(true));
         } else {
-            redis.opsForStream().add(record);
+            recordId = redis.opsForStream().add(record);
         }
+        if (recordId == null) {
+            throw new IllegalStateException("direct-STT transcript XADD returned no record id");
+        }
+        // This is the id the assembler's sourceEventIds audit trail is written in.
+        return recordId.getValue();
     }
 
     private static String nullSafe(final String value) {

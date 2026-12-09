@@ -9,12 +9,15 @@ import com.example.audiogateway.dto.ErrorResponse;
 import com.example.audiogateway.dto.FinishResponse;
 import com.example.audiogateway.dto.RecordingConsentRequest;
 import com.example.audiogateway.dto.RecordingConsentResponse;
+import com.example.audiogateway.dto.RecordingConsentRevocationRequest;
+import com.example.audiogateway.dto.RecordingConsentRevocationResponse;
 import com.example.audiogateway.dto.StartSessionRequest;
 import com.example.audiogateway.dto.StartSessionResponse;
 import com.example.audiogateway.dto.StatusResponse;
 import com.example.audiogateway.dto.TranscriptEventResponse;
 import com.example.audiogateway.dto.TranscriptEventsResponse;
 import com.example.audiogateway.service.AudioChunkDispatcher;
+import com.example.audiogateway.service.AudioChunkDispatcher.SessionFinishCommand;
 import com.example.audiogateway.service.AudioGatewayAuditSink;
 import com.example.audiogateway.service.AudioGatewayAuditSink.AuditEvent;
 import com.example.audiogateway.service.AudioSessionRegistry;
@@ -22,13 +25,16 @@ import com.example.audiogateway.service.AudioSessionRegistry.ChunkOutcome;
 import com.example.audiogateway.service.AudioSessionRegistry.ChunkRecordCommand;
 import com.example.audiogateway.service.AudioSessionRegistry.CreateOutcome;
 import com.example.audiogateway.service.AudioSessionRegistry.FinishOutcome;
+import com.example.audiogateway.service.AudioSessionRegistry.ExpiryOutcome;
 import com.example.audiogateway.service.AudioSessionRegistry.SessionCreateCommand;
+import com.example.audiogateway.service.AudioSessionExpiryCoordinator;
 import com.example.audiogateway.service.DirectSttTranscriptEventReader;
 import com.example.audiogateway.service.MeetingAccessValidator;
 import com.example.audiogateway.service.MeetingAccessValidator.Decision;
 import com.example.audiogateway.service.SessionRecord;
 import com.example.audiogateway.service.SessionState;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.validation.Valid;
 import java.time.Duration;
 import java.security.MessageDigest;
@@ -60,6 +66,7 @@ import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import com.example.audiogateway.service.SpeechContextTermMerger;
 
 /**
  * Audio Gateway Contract 1.0 — session lifecycle + chunk admission endpoints.
@@ -99,20 +106,27 @@ public class AudioSessionController {
     private final AudioChunkDispatcher dispatcher;
     private final AudioGatewayAuditSink auditSink;
     private final MeetingAccessValidator meetingAccessValidator;
+    private final MeterRegistry meters;
     private final DirectSttTranscriptEventReader transcriptEventReader;
+    private final AudioSessionExpiryCoordinator expiryCoordinator;
 
     public AudioSessionController(final AudioGatewayProperties props,
                                   final AudioSessionRegistry registry,
                                   final AudioChunkDispatcher dispatcher,
                                   final AudioGatewayAuditSink auditSink,
                                   final MeetingAccessValidator meetingAccessValidator,
-                                  final DirectSttTranscriptEventReader transcriptEventReader) {
+                                  final MeterRegistry meters,
+                                  final DirectSttTranscriptEventReader transcriptEventReader,
+                                  final AudioSessionExpiryCoordinator expiryCoordinator) {
         this.props = props;
         this.registry = registry;
         this.dispatcher = dispatcher;
         this.auditSink = auditSink;
         this.meetingAccessValidator = meetingAccessValidator;
+        this.meters = meters;
+        meters.counter("audio_gateway_session_finish_notification_error");
         this.transcriptEventReader = transcriptEventReader;
+        this.expiryCoordinator = expiryCoordinator;
     }
 
     // ----- POST /sessions ---------------------------------------------------
@@ -139,9 +153,17 @@ public class AudioSessionController {
         if (userId == null) return Mono.just(forbidden(props.getJwt().getUserClaim(), corrId));
 
         return meetingAccessValidator.validate(req.meetingId(), jwt, corrId)
-                .map(decision -> decision.allowed()
-                        ? recordConsentAudit(req, tenantId, userId, jwt.getSubject(), corrId)
-                        : meetingAccessError(decision, corrId));
+                .map(decision -> {
+                    if (!decision.allowed()) {
+                        return meetingAccessError(decision, corrId);
+                    }
+                    if (decision.tenantId() == null || decision.orgId() == null) {
+                        return meetingAccessError(
+                                Decision.unavailable("Canonical meeting scope unavailable"), corrId);
+                    }
+                    return recordConsentAudit(
+                            req, tenantId, userId, jwt.getSubject(), decision, corrId);
+                });
     }
 
     private ResponseEntity<?> recordConsentAudit(
@@ -149,6 +171,7 @@ public class AudioSessionController {
             final Long tenantId,
             final Long userId,
             final String subjectId,
+            final Decision scope,
             final String corrId) {
         final long acceptedAtMs = Instant.now().toEpochMilli();
         try {
@@ -157,6 +180,8 @@ public class AudioSessionController {
                     req.captureId(),
                     tenantId,
                     userId,
+                    scope.tenantId().toString(),
+                    scope.orgId().toString(),
                     subjectId,
                     req.consentVersion(),
                     req.consentTextHash(),
@@ -185,6 +210,75 @@ public class AudioSessionController {
                 acceptedAtMs));
     }
 
+    /**
+     * Accept a user consent withdrawal only after canonical meeting access is
+     * re-authorized. The Redis audit write is synchronous and fail-closed; the
+     * durable consumer owns idempotent state + meeting-event outbox creation.
+     */
+    @PostMapping("/consents/revocations")
+    public Mono<ResponseEntity<?>> revokeConsent(
+            @Valid @RequestBody final RecordingConsentRevocationRequest req,
+            @AuthenticationPrincipal final Jwt jwt,
+            final ServerWebExchange exchange) {
+        final String corrId = correlationId(exchange);
+        final ResponseEntity<?> authErr = validateAuth(jwt, corrId);
+        if (authErr != null) return Mono.just(authErr);
+
+        final Long tenantId = claimAsLong(jwt, props.getJwt().getTenantClaim());
+        final Long userId = claimAsLong(jwt, props.getJwt().getUserClaim());
+        if (tenantId == null) return Mono.just(forbidden(props.getJwt().getTenantClaim(), corrId));
+        if (userId == null) return Mono.just(forbidden(props.getJwt().getUserClaim(), corrId));
+
+        return meetingAccessValidator.validate(req.meetingId(), jwt, corrId)
+                .map(decision -> {
+                    if (!decision.allowed()) {
+                        return meetingAccessError(decision, corrId);
+                    }
+                    if (decision.tenantId() == null || decision.orgId() == null) {
+                        return meetingAccessError(
+                                Decision.unavailable("Canonical meeting scope unavailable"), corrId);
+                    }
+                    return recordConsentRevocationAudit(req, tenantId, userId, jwt.getSubject(), decision, corrId);
+                });
+    }
+
+    private ResponseEntity<?> recordConsentRevocationAudit(
+            final RecordingConsentRevocationRequest req,
+            final Long tenantId,
+            final Long userId,
+            final String subjectId,
+            final Decision scope,
+            final String corrId) {
+        final long revokedAtMs = Instant.now().toEpochMilli();
+        try {
+            auditSink.emit(new AuditEvent.RecordingConsentRevoked(
+                    req.meetingId(),
+                    req.captureId(),
+                    tenantId,
+                    userId,
+                    scope.tenantId().toString(),
+                    scope.orgId().toString(),
+                    subjectId,
+                    req.consentVersion(),
+                    req.consentRevision(),
+                    req.reasonCode(),
+                    corrId,
+                    revokedAtMs));
+        } catch (Exception ex) {
+            log.warn("ALERT consent revoke audit persist failed; command denied err={} meetingId={} captureId={}",
+                    ex.getClass().getSimpleName(), req.meetingId(), req.captureId());
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(ErrorResponse.of(
+                    ErrorResponse.CODE_AUDIT_UNAVAILABLE,
+                    "Recording consent revocation persistence unavailable",
+                    corrId,
+                    true));
+        }
+
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(new RecordingConsentRevocationResponse(
+                req.meetingId(), req.captureId(), req.consentVersion(), req.consentRevision(),
+                req.reasonCode(), corrId, revokedAtMs));
+    }
+
     @PostMapping("/sessions")
     public Mono<ResponseEntity<?>> startSession(
             @RequestHeader(value = "Idempotency-Key", required = false) final String idempotencyKey,
@@ -208,21 +302,42 @@ public class AudioSessionController {
         if (tenantId == null) return Mono.just(forbidden(props.getJwt().getTenantClaim(), corrId));
         if (userId == null) return Mono.just(forbidden(props.getJwt().getUserClaim(), corrId));
 
+        final String sttProvider;
+        try {
+            sttProvider = props.getDirectStt().resolveRequestedProvider(req.sttProvider());
+        } catch (final IllegalArgumentException ex) {
+            return Mono.just(ResponseEntity.badRequest().body(ErrorResponse.of(
+                    ErrorResponse.CODE_STT_PROVIDER_UNAVAILABLE,
+                    "Requested STT provider is not available",
+                    corrId,
+                    false)));
+        }
+
         return meetingAccessValidator.validate(req.meetingId(), jwt, corrId)
                 .map(decision -> decision.allowed()
-                        ? createSession(req, idempotencyKey, tenantId, userId, corrId)
+                        ? createSession(req, sttProvider, idempotencyKey, tenantId, userId,
+                                decision.speechContextTerms(), corrId)
                         : meetingAccessError(decision, corrId));
     }
 
     private ResponseEntity<?> createSession(
             final StartSessionRequest req,
+            final String sttProvider,
             final String idempotencyKey,
             final Long tenantId,
             final Long userId,
+            final java.util.List<String> meetingSpeechContextTerms,
             final String corrId) {
         final long now = Instant.now().toEpochMilli();
+        final String transcriptionMode = req.transcriptionMode() == null
+                ? "balanced"
+                : req.transcriptionMode();
         final CreateOutcome outcome = registry.create(new SessionCreateCommand(
                 tenantId, userId, req.meetingId(), req.deviceId(), req.language(),
+                sttProvider, transcriptionMode,
+                // platform-backend#1024 slice 2: consent-bound meeting vocabulary leads,
+                // the recorder's own terms follow (see SpeechContextTermMerger).
+                SpeechContextTermMerger.merge(meetingSpeechContextTerms, req.contextTerms()),
                 req.audioFormat(), req.sampleRateHz(), req.channels(),
                 idempotencyKey, now));
 
@@ -377,6 +492,36 @@ public class AudioSessionController {
                             corrId, false)));
         }
 
+        // #428 (Codex reopen): Bounds.maxSessionMinutes was config-only — never
+        // enforced. sessionStartMs is server-assigned (Instant.now() at session
+        // create, not client input), so comparing it to server "now" is safe.
+        //
+        // maxBufferedSeconds is intentionally NOT enforced here — see PR
+        // description. chunkStartedAtMs is a client-supplied header; the existing
+        // ChunkAdmissionContractTest/ChunkDispatchContractTest fixtures send it as
+        // an arbitrary ordering value (literal "0", or a fixed constant far in the
+        // past), not a real wall-clock capture time. Enforcing "now - chunkStartedAtMs
+        // <= maxBufferedSeconds" against that convention would reject those existing,
+        // currently-valid contract tests. This needs a design decision (a
+        // real-clock contract for the header, or a different staleness signal)
+        // before it can be safely enforced — left as an explicit open item.
+        final long admissionCheckNowMs = Instant.now().toEpochMilli();
+        final ExpiryOutcome expiry = expiryCoordinator.expireIfDue(
+                sessionId, admissionCheckNowMs, corrId);
+        if (expiry instanceof ExpiryOutcome.Expired
+                || expiry instanceof ExpiryOutcome.CleanupFailed
+                || expiry instanceof ExpiryOutcome.NotFound) {
+            safeAudit(new AuditEvent.ChunkAdmissionRejected(
+                    sessionId, tenantId, userId, chunkSeq, 409,
+                    ErrorResponse.CODE_SESSION_EXPIRED, null, corrId, admissionCheckNowMs));
+            return Mono.just(ResponseEntity
+                    .status(HttpStatus.CONFLICT)
+                    .body(ErrorResponse.of(
+                            ErrorResponse.CODE_SESSION_EXPIRED,
+                            "Session exceeds max-session-minutes=" + props.getBounds().getMaxSessionMinutes(),
+                            corrId, false)));
+        }
+
         final long maxAllowed = maxChunkBytes;
         final long capturedChunkSeq = chunkSeq;
         final long capturedChunkStartedAtMs = chunkStartedAtMs;
@@ -507,6 +652,18 @@ public class AudioSessionController {
                         .body(ErrorResponse.of(
                                 ErrorResponse.CODE_IDEMPOTENCY_CONFLICT,
                                 "Same chunkSeq=" + chunkSeq + " with different Idempotency-Key or payload",
+                                corrId, false));
+            }
+            case ChunkOutcome.SessionExpired expired -> {
+                safeAudit(new AuditEvent.ChunkAdmissionRejected(
+                        sessionId, tenantId, userId, chunkSeq, 409,
+                        ErrorResponse.CODE_SESSION_EXPIRED, null, corrId, ts));
+                yield ResponseEntity
+                        .status(HttpStatus.CONFLICT)
+                        .body(ErrorResponse.of(
+                                ErrorResponse.CODE_SESSION_EXPIRED,
+                                "Session exceeds max-session-minutes="
+                                        + props.getBounds().getMaxSessionMinutes(),
                                 corrId, false));
             }
             case ChunkOutcome.DispatchQueueFull qf -> {
@@ -695,11 +852,17 @@ public class AudioSessionController {
         if (tenantId == null) return Mono.just(forbidden(props.getJwt().getTenantClaim(), corrId));
         if (userId == null) return Mono.just(forbidden(props.getJwt().getUserClaim(), corrId));
 
-        final FinishOutcome outcome = registry.finish(sessionId, idempotencyKey, tenantId, userId);
+        final FinishOutcome outcome = registry.finish(
+                sessionId, idempotencyKey, tenantId, userId,
+                Instant.now().toEpochMilli(), corrId, dispatcher);
         return Mono.just(switch (outcome) {
-            case FinishOutcome.Finished f -> ResponseEntity.ok(new FinishResponse(
-                    f.record().sessionId(), corrId,
-                    f.record().state().name(), f.record().finishedAtMs(), false));
+            case FinishOutcome.Finished f -> {
+                notifyDispatcherFinished(new SessionFinishCommand(
+                        f.record().sessionId(), tenantId, userId, corrId));
+                yield ResponseEntity.ok(new FinishResponse(
+                        f.record().sessionId(), corrId,
+                        f.record().state().name(), f.record().finishedAtMs(), false));
+            }
             case FinishOutcome.AlreadyFinished af -> ResponseEntity.ok(new FinishResponse(
                     af.record().sessionId(), corrId,
                     af.record().state().name(), af.record().finishedAtMs(), true));
@@ -721,7 +884,24 @@ public class AudioSessionController {
                             ErrorResponse.CODE_IDEMPOTENCY_CONFLICT,
                             "Idempotency-Key reused for already-finished session with different key",
                             corrId, false));
+            case FinishOutcome.SessionExpired expired -> ResponseEntity
+                    .status(HttpStatus.CONFLICT)
+                    .body(ErrorResponse.of(
+                            ErrorResponse.CODE_SESSION_EXPIRED,
+                            "Session exceeds max-session-minutes="
+                                    + props.getBounds().getMaxSessionMinutes(),
+                            corrId, false));
         });
+    }
+
+    private void notifyDispatcherFinished(final SessionFinishCommand command) {
+        try {
+            dispatcher.finishSession(command);
+        } catch (final RuntimeException ex) {
+            meters.counter("audio_gateway_session_finish_notification_error").increment();
+            log.warn("Session finish downstream notification failed sessionId={} correlationId={} error={}",
+                    command.sessionId(), command.correlationId(), ex.getClass().getSimpleName());
+        }
     }
 
     // ----- helpers ---------------------------------------------------------
@@ -937,6 +1117,8 @@ public class AudioSessionController {
                 base + "/chunks",
                 base + "/status",
                 base + "/finish",
-                record.sessionStartMs());
+                record.sessionStartMs(),
+                record.sttProvider(),
+                record.transcriptionMode());
     }
 }

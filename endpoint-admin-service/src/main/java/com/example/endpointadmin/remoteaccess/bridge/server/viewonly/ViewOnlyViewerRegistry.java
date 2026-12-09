@@ -7,6 +7,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.UUID;
 
 /**
  * Faz 22.6 #1580 (Codex 019f078a) — the broker→operator VIEW_ONLY fanout seam. It is the ONLY thing that turns
@@ -19,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *       can only RECEIVE screen frames; there is no path from a viewer back to the agent. A test asserts the
  *       package carries no control-plane import.</li>
  *   <li><b>Bounded fanout.</b> At most {@code maxViewersPerSession} viewers per session (default 1 — the
- *       one-to-one pilot invariant); {@link #subscribe} returns empty once the bound is reached.</li>
+ *       one-to-one pilot invariant); {@link #reserve} returns empty once the bound is reached.</li>
  *   <li><b>Latest-wins, never blocks.</b> {@link #publish} offers each subscriber the newest frame with
  *       single-slot latest-wins backpressure (see {@link ViewOnlyViewerSubscription}); a slow viewer never
  *       delays the DATA stream.</li>
@@ -43,12 +44,12 @@ public final class ViewOnlyViewerRegistry {
     }
 
     /**
-     * Subscribe an operator viewer to a session's live screen frames.
-     *
-     * @param frameAvailable optional, non-blocking wake hook invoked after each newly offered frame (nullable)
-     * @return the subscription, or empty if the per-session viewer bound is already reached
+     * Reserve a bounded viewer slot without accepting frames. The controller uses this before writing VIEW_START,
+     * then calls {@link #activate(ViewOnlyViewerSubscription)} only after the audit transaction has committed.
      */
-    public Optional<ViewOnlyViewerSubscription> subscribe(String sessionId, Runnable frameAvailable) {
+    public Optional<ViewOnlyViewerSubscription> reserve(String sessionId, String streamId,
+                                                         String operatorTenantId, String operatorSubject,
+                                                         Runnable frameAvailable) {
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId is required");
         }
@@ -61,10 +62,49 @@ public final class ViewOnlyViewerRegistry {
                 return Optional.empty();
             }
             ViewOnlyViewerSubscription subscription = new ViewOnlyViewerSubscription(
-                    sessionId, "vw-" + viewerSeq.incrementAndGet(), frameAvailable);
+                    sessionId, streamId, operatorTenantId, operatorSubject,
+                    "vw-" + viewerSeq.incrementAndGet() + "-" + UUID.randomUUID(),
+                    frameAvailable, false);
             subs.add(subscription);
             return Optional.of(subscription);
         }
+    }
+
+    /** Activate an exact reserved subscription; false means it was closed or removed before activation. */
+    public boolean activate(ViewOnlyViewerSubscription subscription) {
+        if (subscription == null) {
+            return false;
+        }
+        CopyOnWriteArrayList<ViewOnlyViewerSubscription> subs = bySession.get(subscription.sessionId());
+        if (subs == null) {
+            return false;
+        }
+        synchronized (subs) {
+            return subs.contains(subscription) && subscription.activate();
+        }
+    }
+
+    /**
+     * Bind a browser render acknowledgement to the exact live session/stream/viewer subscription. The opaque
+     * viewer id is generated server-side and the subscription itself enforces sent-frame and replay checks.
+     */
+    public Optional<ViewOnlyViewerSubscription.RenderAcknowledgement> acknowledgeRendered(
+            String sessionId, String streamId, String operatorTenantId, String operatorSubject,
+            String viewerId, long frameSeq, long acknowledgedAtEpochMillis) {
+        if (sessionId == null || sessionId.isBlank() || streamId == null || streamId.isBlank()
+                || viewerId == null || viewerId.isBlank()) {
+            return Optional.empty();
+        }
+        List<ViewOnlyViewerSubscription> subs = bySession.get(sessionId);
+        if (subs == null) {
+            return Optional.empty();
+        }
+        return subs.stream()
+                .filter(sub -> !sub.isClosed())
+                .filter(sub -> viewerId.equals(sub.viewerId()) && streamId.equals(sub.streamId()))
+                .filter(sub -> sub.isOwnedBy(operatorTenantId, operatorSubject))
+                .findFirst()
+                .flatMap(sub -> sub.acknowledgeRendered(frameSeq, acknowledgedAtEpochMillis));
     }
 
     /**
@@ -73,18 +113,39 @@ public final class ViewOnlyViewerRegistry {
      * @return the number of OPEN viewers the frame was delivered to (0 = dropped, no viewer)
      */
     public int publish(ViewOnlyFrame frame) {
+        return publish(frame, null);
+    }
+
+    /**
+     * Fan a frame out and, when at least one open viewer accepted it, run the metadata-only observation callback
+     * before a concurrent {@link #unsubscribe(ViewOnlyViewerSubscription)} can complete. This is the lifecycle
+     * barrier between broker-observed frame metadata and the durable viewer {@code VIEW_STOP}: once unsubscribe
+     * returns, no accepted frame can still publish its observation metadata after the stop record.
+     *
+     * <p>The callback must be short and content-free. The recording-off handler uses it only for counters and the
+     * structured metadata audit line; screen bytes are never passed to it.
+     */
+    public int publish(ViewOnlyFrame frame, Runnable afterDelivered) {
         Objects.requireNonNull(frame, "frame");
         List<ViewOnlyViewerSubscription> subs = bySession.get(frame.sessionId());
         if (subs == null || subs.isEmpty()) {
             return 0;
         }
-        int delivered = 0;
-        for (ViewOnlyViewerSubscription sub : subs) {
-            if (sub.offer(frame)) {
-                delivered++;
+        synchronized (subs) {
+            int delivered = 0;
+            for (ViewOnlyViewerSubscription sub : subs) {
+                // A session may have more than one independently-authorized VIEW_ONLY operation over its lifetime.
+                // Never offer one stream's frame to a viewer bound to another stream; this prevents cross-stream
+                // observation and avoids terminating the legitimate viewer when markSent applies its final guard.
+                if (sub.streamId().equals(frame.streamId()) && sub.offer(frame)) {
+                    delivered++;
+                }
             }
+            if (delivered > 0 && afterDelivered != null) {
+                afterDelivered.run();
+            }
+            return delivered;
         }
-        return delivered;
     }
 
     /** Current OPEN viewer count for a session (closed entries excluded) — observability / tests. */
@@ -101,20 +162,27 @@ public final class ViewOnlyViewerRegistry {
         if (subscription == null) {
             return;
         }
-        subscription.close();
         CopyOnWriteArrayList<ViewOnlyViewerSubscription> subs = bySession.get(subscription.sessionId());
         if (subs != null) {
-            subs.remove(subscription);
-            subs.removeIf(ViewOnlyViewerSubscription::isClosed);
+            synchronized (subs) {
+                subscription.close();
+                subs.remove(subscription);
+                subs.removeIf(ViewOnlyViewerSubscription::isClosed);
+            }
             bySession.computeIfPresent(subscription.sessionId(), (s, list) -> list.isEmpty() ? null : list);
+        } else {
+            subscription.close();
         }
     }
 
     /** Detach every viewer for a session (called when the session ends — no stale viewer slot). */
     public void closeSession(String sessionId) {
-        CopyOnWriteArrayList<ViewOnlyViewerSubscription> subs = bySession.remove(sessionId);
+        CopyOnWriteArrayList<ViewOnlyViewerSubscription> subs = bySession.get(sessionId);
         if (subs != null) {
-            subs.forEach(ViewOnlyViewerSubscription::close);
+            synchronized (subs) {
+                bySession.remove(sessionId, subs);
+                subs.forEach(ViewOnlyViewerSubscription::close);
+            }
         }
     }
 }

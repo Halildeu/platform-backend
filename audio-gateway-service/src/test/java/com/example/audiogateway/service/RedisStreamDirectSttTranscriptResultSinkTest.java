@@ -48,6 +48,13 @@ class RedisStreamDirectSttTranscriptResultSinkTest {
                 7L,
                 5L,
                 1_000L,
+                2L,
+                3L,
+                5L,
+                1_000L,
+                2_000L,
+                1_000,
+                "window_full",
                 "22222222-2222-4222-8222-222222222222",
                 "desktop-smoke-1",
                 "tr",
@@ -56,7 +63,8 @@ class RedisStreamDirectSttTranscriptResultSinkTest {
                 1,
                 "corr-direct-stt",
                 "deadbeefcafe0000sha",
-                512);
+                512,
+                DirectSttTranscriptResultContext.Transport.REST, 1L);
     }
 
     private static TranscriptResult result() {
@@ -88,12 +96,22 @@ class RedisStreamDirectSttTranscriptResultSinkTest {
                 .containsEntry("schemaVersion", "audioGateway.directSttTranscriptResult.v1")
                 .containsEntry("eventType", "DIRECT_STT_TRANSCRIPT_RESULT")
                 .containsEntry("sessionId", "SES-abc")
+                // Ordering key: windowSeq restarts per sequence space, so a consumer can
+                // only order correctly if the epoch travels with it.
+                .containsEntry("transportEpoch", "1")
                 .containsEntry("tenantId", "42")
                 .containsEntry("userId", "7")
                 .containsEntry("meetingId", "22222222-2222-4222-8222-222222222222")
                 .containsEntry("deviceId", "desktop-smoke-1")
                 .containsEntry("chunkSeq", "5")
                 .containsEntry("chunkStartedAtMs", "1000")
+                .containsEntry("windowSeq", "2")
+                .containsEntry("firstChunkSeq", "3")
+                .containsEntry("lastChunkSeq", "5")
+                .containsEntry("windowStartedAtMs", "1000")
+                .containsEntry("windowEndedAtMs", "2000")
+                .containsEntry("audioDurationMs", "1000")
+                .containsEntry("flushReason", "window_full")
                 .containsEntry("correlationId", "corr-direct-stt")
                 .containsEntry("sha256", "deadbeefcafe0000sha")
                 .containsEntry("byteLength", "512")
@@ -161,5 +179,15 @@ class RedisStreamDirectSttTranscriptResultSinkTest {
 
         assertThatThrownBy(() -> sink.emit(result(), context()))
                 .isInstanceOf(QueryTimeoutException.class);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void emitFailsClosedWhenRedisReturnsNoRecordId() {
+        when(streamOps.add(any(MapRecord.class))).thenReturn(null);
+
+        assertThatThrownBy(() -> sink.emit(result(), context()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("direct-STT transcript XADD returned no record id");
     }
 }

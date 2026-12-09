@@ -10,10 +10,14 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
 
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -64,17 +68,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 @TestPropertySource(properties = {
     "notify.audit.retention-enabled=true",
     "notify.audit.retention-scheduling-enabled=false",
-    // Codex iter-2 absorb: with retention-days=30, V8 migration's initial
-    // partitions (audit_event_v2_2026_02..07) ALSO become eligible for
-    // detach because their range_end is < cutoff. This bleeds across to
-    // AuditPartitionV8IntegrationTest's
-    // v8MigrationCreatedPartitionedTableWithExpectedPartitions assertion.
-    // Use retention-days=365 so cutoff = (now - 1y) ≈ 2025-05-09:
-    //   - Our disposable 2024-01 partition (range_end 2024-02-01) IS eligible
-    //   - V8 initial 2026-02..07 partitions (range_end 2026-03-01..2026-08-01)
-    //     are NOT eligible
-    // This isolates retention behavior to ONLY our disposable fixture.
-    "notify.audit.retention-days=365",
+    // retention-days is set in retentionWindow() (@DynamicPropertySource):
+    // the eligibility cutoff must sit between the disposable fixture's
+    // range_end (2024-02-01, must BE eligible) and V8's first initial
+    // partition range_end (2026-03-01, must NOT be eligible — bleeds into
+    // AuditPartitionV8IntegrationTest otherwise). A static day-count walks
+    // forward with the wall clock and crosses 2026-03-01 in early 2027, so
+    // the cutoff is pinned to a calendar date instead.
     // Codex 019e0bb6 RED absorb: NotifyConfig.AuditConfig.retentionGraceHours
     // is `@Min(1)` validated; grace=0 fails @Validated bean instantiation
     // before Spring context loads. Use grace=1 and time-travel the
@@ -89,6 +89,15 @@ class AuditPartitionRetentionDetachDropTest extends AbstractPostgresTest {
     @Autowired AuditPartitionRetentionService retentionService;
     @Autowired JdbcTemplate jdbc;
 
+    @DynamicPropertySource
+    static void retentionWindow(DynamicPropertyRegistry registry) {
+        // Pin the detach-eligibility cutoff to a fixed calendar date rather
+        // than a fixed day-count (see @TestPropertySource note above).
+        long days = ChronoUnit.DAYS.between(
+            LocalDate.of(2025, 6, 1), LocalDate.now(ZoneOffset.UTC));
+        registry.add("notify.audit.retention-days", () -> Long.toString(days));
+    }
+
     @org.junit.jupiter.api.BeforeEach
     void cleanRetentionState() {
         // Same isolation pattern as AuditPartitionV8IntegrationTest.
@@ -99,12 +108,28 @@ class AuditPartitionRetentionDetachDropTest extends AbstractPostgresTest {
         // recentPartition test in case its cleanup didn't run (test failure).
         jdbc.execute("DROP TABLE IF EXISTS notify.audit_event_v2_2024_01");
         jdbc.execute("DROP TABLE IF EXISTS notify.audit_event_v2_2099_12");
+        rebuildDefaultPartition();
+    }
+
+    private void rebuildDefaultPartition() {
+        // Shared-container schema: other suites in this module insert audit
+        // rows with occurred_at = NOW(), and past V8's static partition
+        // horizon (2026-08-01) those land in the DEFAULT partition (CI
+        // 2026-08-15, class-order dependent coin-flip red). The service now
+        // rescues such rows itself (PR #1108), but this suite's assertions
+        // count partitions and retention-log rows — rebuild the DEFAULT
+        // partition empty so foreign rows can't route this class's cycles
+        // through the rescue path mid-test. DROP is DDL — the V7 append-only
+        // row triggers block only UPDATE/DELETE.
+        jdbc.execute("DROP TABLE IF EXISTS notify.audit_event_v2_default");
+        jdbc.execute("CREATE TABLE IF NOT EXISTS notify.audit_event_v2_default "
+            + "PARTITION OF notify.audit_event_v2 DEFAULT");
     }
 
     @Test
     void detachOldPartitionInsertsLogRowAndRemovesFromInheritance() {
         // Setup: create a disposable old partition (range 2024-01-01 → 2024-02-01).
-        // retention-days=30 means cutoff = today - 30d ≈ 2026-04-09;
+        // The cutoff is pinned to 2025-06-01 (see retentionWindow());
         // partition range_end 2024-02-01 << cutoff → eligible for detach.
         createOldPartition("audit_event_v2_2024_01", "2024-01-01", "2024-02-01");
 
@@ -260,6 +285,12 @@ class AuditPartitionRetentionDetachDropTest extends AbstractPostgresTest {
         // status to dropped which keeps row count the same.
         assertThat(logCountAfterSecond).isEqualTo(1L);
     }
+
+    // NOTE (2026-08-15): the earlier regression test asserting "stray DEFAULT
+    // rows block the cycle until evicted" was removed on purpose. PR #1108
+    // (parallel session) taught ensureFuturePartitions() to RESCUE stranded
+    // DEFAULT rows instead of failing, so the blocked-cycle premise no longer
+    // holds — that contract is now pinned by AuditPartitionDefaultRescueTest.
 
     /** Create + ATTACH a disposable partition for testing. */
     private void createOldPartition(String partitionName, String rangeStart, String rangeEnd) {

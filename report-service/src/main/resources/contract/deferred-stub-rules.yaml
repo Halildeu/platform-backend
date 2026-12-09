@@ -11,19 +11,4 @@
 # Reference: ADR-0017 Contract-Registry Cross-Check Pattern, R16 close-out
 # discipline gap (session-handoff-2026-05-14-session-53).
 
-deferred_stub_rules:
-  - rule_id: RC-009
-    file: RC009ActionScopeValid.java
-    reason: "2026-07-01 renewal: actions field hâlâ ReportDefinition record'una parse edilmiyor; kalıcı fix actions[] schema/record/fixture migration + RC-009 enforcement gerektirir. Kısa deferral; stub suistimal kapısı değildir."
-    owner: platform-team
-    deferral_until: "2026-07-08"
-    tracking_pr: 785
-    adr: ADR-0017
-
-  - rule_id: RC-010
-    file: RC010DestructiveActionRequiresPermissionAndConfirm.java
-    reason: "2026-07-01 renewal: actions[] field hâlâ ReportDefinition record'una parse edilmiyor; kalıcı fix RC-009 ile aynı action model migration sonrası destructive=true için permission + confirmation enforcement gerektirir."
-    owner: platform-team
-    deferral_until: "2026-07-08"
-    tracking_pr: 785
-    adr: ADR-0017
+deferred_stub_rules: []

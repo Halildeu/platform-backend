@@ -12,6 +12,8 @@ import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.time.Instant;
 import java.util.Objects;
@@ -59,6 +61,15 @@ public class Meeting {
     @Column(name = "description", length = 4000)
     private String description;
 
+    /**
+     * Consent-bound speech-context terms (platform-backend#1024): JSON array of
+     * normalised vocabulary hints for STT, or {@code null} when absent. Retained
+     * and erased with the meeting row; never copied into events, logs or metrics.
+     */
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "speech_context_terms")
+    private String speechContextTerms;
+
     @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false, length = 32)
     private MeetingStatus status = MeetingStatus.SCHEDULED;
@@ -68,6 +79,13 @@ public class Meeting {
 
     @Column(name = "scheduled_end")
     private Instant scheduledEnd;
+
+    /**
+     * Canonical meeting-history key. It starts as the scheduled start (or
+     * creation time) and is replaced by the first attended recording start.
+     */
+    @Column(name = "started_at", nullable = false)
+    private Instant startedAt;
 
     @Column(name = "organizer_subject", nullable = false, length = 255)
     private String organizerSubject;
@@ -96,6 +114,9 @@ public class Meeting {
         }
         if (updatedAt == null) {
             updatedAt = now;
+        }
+        if (startedAt == null) {
+            startedAt = scheduledStart != null ? scheduledStart : createdAt;
         }
     }
 
@@ -150,6 +171,14 @@ public class Meeting {
         this.description = description;
     }
 
+    public String getSpeechContextTerms() {
+        return speechContextTerms;
+    }
+
+    public void setSpeechContextTerms(String speechContextTerms) {
+        this.speechContextTerms = speechContextTerms;
+    }
+
     public MeetingStatus getStatus() {
         return status;
     }
@@ -172,6 +201,14 @@ public class Meeting {
 
     public void setScheduledEnd(Instant scheduledEnd) {
         this.scheduledEnd = scheduledEnd;
+    }
+
+    public Instant getStartedAt() {
+        return startedAt;
+    }
+
+    public void setStartedAt(Instant startedAt) {
+        this.startedAt = startedAt;
     }
 
     public String getOrganizerSubject() {

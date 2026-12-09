@@ -3,6 +3,7 @@ package com.example.meeting.model;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.UUID;
+import java.time.Instant;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -38,6 +39,17 @@ class MeetingEntityTest {
     }
 
     @Test
+    void meeting_prePersistUsesScheduledStartAsCanonicalHistoryStart() {
+        Meeting meeting = new Meeting();
+        Instant scheduledStart = Instant.parse("2026-07-18T09:00:00Z");
+        meeting.setScheduledStart(scheduledStart);
+
+        meeting.prePersist();
+
+        assertThat(meeting.getStartedAt()).isEqualTo(scheduledStart);
+    }
+
+    @Test
     void session_effectiveOrgId_fallsBackToTenant_andDefaultsTranscriptPending() {
         UUID tenant = UUID.randomUUID();
         MeetingSession s = new MeetingSession();
@@ -54,6 +66,16 @@ class MeetingEntityTest {
         a.setOrgId(org);
         assertThat(a.getEffectiveOrgId()).isEqualTo(org);
         assertThat(a.getStatus()).isEqualTo(MeetingActionStatus.OPEN);
+    }
+
+    @Test
+    void agendaItem_effectiveOrgIdFallsBackToTenant_andDefaultsPending() {
+        UUID tenant = UUID.randomUUID();
+        MeetingAgendaItem item = new MeetingAgendaItem();
+        item.setTenantId(tenant);
+
+        assertThat(item.getEffectiveOrgId()).isEqualTo(tenant);
+        assertThat(item.getStatus()).isEqualTo(MeetingAgendaItemStatus.PENDING);
     }
 
     @Test

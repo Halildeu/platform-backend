@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.example.audiogateway.service.AudioChunkDispatcher;
 import com.example.audiogateway.service.DirectSttForwardingDispatcher;
+import com.example.audiogateway.service.DirectSttProviderRegistry;
 import com.example.audiogateway.service.NoOpAudioChunkDispatcher;
 import com.example.audiogateway.service.RedisStreamsAudioChunkDispatcher;
 
@@ -59,6 +60,7 @@ class DirectSttWiringTest {
     @TestPropertySource(properties = {
             ISSUER,
             "audio.gateway.direct-stt.enabled=true",
+            "audio.gateway.direct-stt.transcript-result-stream.enabled=true",
             "audio.gateway.direct-stt.transcribe-url=http://localhost:18999/transcribe"
     })
     class DirectSttEnabledNoopMode {
@@ -74,6 +76,38 @@ class DirectSttWiringTest {
         }
     }
 
+    /** Speechmatics selection must wire its adapter without silently creating internal HTTP. */
+    @Nested
+    @SpringBootTest
+    @TestPropertySource(properties = {
+            ISSUER,
+            "audio.gateway.direct-stt.enabled=true",
+            "audio.gateway.direct-stt.provider=speechmatics",
+            "audio.gateway.direct-stt.selectable-providers=speechmatics",
+            "audio.gateway.direct-stt.transcript-result-stream.enabled=true",
+            "audio.gateway.direct-stt.speechmatics.api-key=test-key-not-a-secret"
+    })
+    class SpeechmaticsProviderEnabled {
+
+        @Autowired
+        private ApplicationContext ctx;
+
+        @Autowired
+        private AudioChunkDispatcher injectedDispatcher;
+
+        @Autowired
+        private DirectSttProviderRegistry providerRegistry;
+
+        @Test
+        void speechmaticsAdapterIsSelected() {
+            assertThat(injectedDispatcher).isInstanceOf(DirectSttForwardingDispatcher.class);
+            assertThat(providerRegistry.require("speechmatics").providerId())
+                    .isEqualTo("speechmatics");
+            assertThat(providerRegistry.selectableProviderIds()).containsExactly("speechmatics");
+            assertThat(ctx.containsBean("directSttWebClient")).isTrue();
+        }
+    }
+
     /**
      * Flag ON + mode=redis: BOTH RedisStreamsAudioChunkDispatcher (@Primary) and the
      * decorator (@Primary) exist; the BeanFactoryPostProcessor demotes Redis so the single
@@ -85,6 +119,7 @@ class DirectSttWiringTest {
             ISSUER,
             "audio.gateway.dispatcher.mode=redis",
             "audio.gateway.direct-stt.enabled=true",
+            "audio.gateway.direct-stt.transcript-result-stream.enabled=true",
             "audio.gateway.direct-stt.transcribe-url=http://localhost:18999/transcribe"
     })
     class DirectSttEnabledRedisMode {

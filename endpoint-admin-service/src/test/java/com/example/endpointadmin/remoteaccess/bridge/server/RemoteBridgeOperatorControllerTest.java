@@ -18,6 +18,7 @@ import com.example.endpointadmin.remoteaccess.bridge.orchestrator.OperatorStepUp
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.OperatorOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionCloseOutcome;
+import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionDuressSignalOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionOpenOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSessionStore;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,6 +33,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.hamcrest.Matchers.contains;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -45,6 +47,8 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -97,6 +101,64 @@ class RemoteBridgeOperatorControllerTest {
     // ---- authenticate first ----
 
     @Test
+    void lifecycleStatusRequiresAuthentication() throws Exception {
+        mvc.perform(get(BASE + "s-owned")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void lifecycleStatusHidesMissingForeignAndCrossTenantSessions() throws Exception {
+        for (String id : List.of("s-missing", "s-foreign", "s-cross-tenant")) {
+            mvc.perform(get(BASE + id).header("Authorization", AUTH)).andExpect(status().isNotFound());
+        }
+    }
+
+    @Test
+    void lifecycleStatusExposesOnlyNonCacheableOwnedMetadata() throws Exception {
+        mvc.perform(get(BASE + "s-owned").header("Authorization", AUTH))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.sessionId").value("s-owned"))
+                .andExpect(jsonPath("$.deviceId").value("dev-owned"))
+                .andExpect(jsonPath("$.state").value("CONSENT_PENDING"))
+                .andExpect(jsonPath("$.terminal").value(false))
+                .andExpect(jsonPath("$.consentActive").value(false))
+                .andExpect(jsonPath("$.stepUpStrength").value("NONE"))
+                .andExpect(jsonPath("$.lastStepUpAtEpochMillis").value(0))
+                .andExpect(jsonPath("$.observedAtEpochMillis").value(NOW))
+                .andExpect(jsonPath("$.transportPeerKey").doesNotExist())
+                .andExpect(jsonPath("$.operatorSubject").doesNotExist())
+                .andExpect(jsonPath("$.policyEnvelopeDigest").doesNotExist());
+        verify(operatorService, never()).handleOperationRequest(any());
+        verify(stepUpHandler, never()).issueChallenge(any(), anyLong());
+    }
+
+    @Test
+    void lifecycleStatusUsesLeaseExpiryNotJustGrantedFlag() throws Exception {
+        var session = store.bySessionId("s-owned").orElseThrow();
+        session.grantConsent(true, NOW + 1);
+        mvc.perform(get(BASE + "s-owned").header("Authorization", AUTH))
+                .andExpect(jsonPath("$.consentActive").value(true));
+        session.grantConsent(true, NOW);
+        mvc.perform(get(BASE + "s-owned").header("Authorization", AUTH))
+                .andExpect(jsonPath("$.consentActive").value(false));
+    }
+
+    @Test
+    void lifecycleStatusNeverShowsConsentActiveAfterLocalAbortOrKill() throws Exception {
+        var session = store.bySessionId("s-owned").orElseThrow();
+        session.grantConsent(true, NOW + 60_000);
+        session.abortLeaseLocally();
+        mvc.perform(get(BASE + "s-owned").header("Authorization", AUTH))
+                .andExpect(jsonPath("$.consentActive").value(false));
+        session.grantConsent(true, NOW + 60_000);
+        session.transition(com.example.endpointadmin.remoteaccess.bridge.RemoteBridgeSessionStateMachine.Event.KILL);
+        mvc.perform(get(BASE + "s-owned").header("Authorization", AUTH))
+                .andExpect(jsonPath("$.state").value("KILLED"))
+                .andExpect(jsonPath("$.terminal").value(true))
+                .andExpect(jsonPath("$.consentActive").value(false));
+    }
+
+    @Test
     void anUnauthenticatedChallengeIs401AndTouchesNoHandler() throws Exception {
         mvc.perform(post(BASE + "s-owned/step-up/challenge")).andExpect(status().isUnauthorized());
         verify(stepUpHandler, never()).issueChallenge(any(), anyLong());
@@ -116,6 +178,14 @@ class RemoteBridgeOperatorControllerTest {
                 .content("{\"operationId\":\"op-1\",\"operation\":\"SCREEN_VIEW\"}"))
                 .andExpect(status().isUnauthorized());
         verify(operatorService, never()).handleOperationRequest(any());
+    }
+
+    @Test
+    void anUnauthenticatedDuressSignalIs401() throws Exception {
+        mvc.perform(post(BASE + "s-owned/duress/signal").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"signal\":\"NONE\"}"))
+                .andExpect(status().isUnauthorized());
+        verify(operatorService, never()).recordDuressSignal(any(), any(), any());
     }
 
     @Test
@@ -184,11 +254,16 @@ class RemoteBridgeOperatorControllerTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"operationId\":\"op-1\",\"operation\":\"SCREEN_VIEW\"}"))
                 .andExpect(status().isNotFound());
+        mvc.perform(post(BASE + "s-cross-tenant/duress/signal").header("Authorization", AUTH)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"signal\":\"NONE\"}"))
+                .andExpect(status().isNotFound());
         mvc.perform(post(BASE + "s-cross-tenant/close").header("Authorization", AUTH))
                 .andExpect(status().isNotFound());
         verify(stepUpHandler, never()).issueChallenge(any(), anyLong());
         verify(stepUpHandler, never()).verifyAndRecord(any(), any(), anyLong());
         verify(operatorService, never()).handleOperationRequest(any());
+        verify(operatorService, never()).recordDuressSignal(any(), any(), any());
         verify(operatorService, never()).closeSession(any(), any());
     }
 
@@ -239,6 +314,66 @@ class RemoteBridgeOperatorControllerTest {
                 .andExpect(jsonPath("$.verified").value(false))
                 .andExpect(jsonPath("$.achievedStrength").value("NONE"))
                 .andExpect(jsonPath("$.verdict").doesNotExist());
+    }
+
+    // ---- duress signal ----
+
+    @Test
+    void aDuressNoneSignalForTheOwnSessionIsRecorded() throws Exception {
+        when(operatorService.recordDuressSignal("s-owned", OWNER,
+                com.example.endpointadmin.remoteaccess.DuressResponsePolicy.DuressSignal.NONE))
+                .thenReturn(new SessionDuressSignalOutcome("s-owned", true, false, null));
+
+        mvc.perform(post(BASE + "s-owned/duress/signal").header("Authorization", AUTH)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"signal\":\"NONE\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.signal").value("NONE"))
+                .andExpect(jsonPath("$.terminal").value(false));
+    }
+
+    @Test
+    void aPositiveDuressSignalCanTerminalizeTheSession() throws Exception {
+        when(operatorService.recordDuressSignal("s-owned", OWNER,
+                com.example.endpointadmin.remoteaccess.DuressResponsePolicy.DuressSignal.PANIC_SIGNAL))
+                .thenReturn(new SessionDuressSignalOutcome("s-owned", true, true, null));
+
+        mvc.perform(post(BASE + "s-owned/duress/signal").header("Authorization", AUTH)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"signal\":\"PANIC_SIGNAL\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.signal").value("PANIC_SIGNAL"))
+                .andExpect(jsonPath("$.terminal").value(true));
+    }
+
+    @Test
+    void malformedOrAmbiguousDuressSignalIs400() throws Exception {
+        String[] badBodies = {
+                "{}",
+                "{\"signal\":\"\"}",
+                "{\"signal\":\"NOT_REAL\"}",
+                "{\"signal\":\"AMBIGUOUS\"}"
+        };
+        for (String body : badBodies) {
+            mvc.perform(post(BASE + "s-owned/duress/signal").header("Authorization", AUTH)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(body))
+                    .andExpect(status().isBadRequest());
+        }
+        verify(operatorService, never()).recordDuressSignal(any(), any(), any());
+    }
+
+    @Test
+    void aServiceRejectedDuressSignalIs409WithoutInternalReason() throws Exception {
+        when(operatorService.recordDuressSignal("s-owned", OWNER,
+                com.example.endpointadmin.remoteaccess.DuressResponsePolicy.DuressSignal.NONE))
+                .thenReturn(new SessionDuressSignalOutcome("s-owned", false, false, "recording-failed"));
+
+        mvc.perform(post(BASE + "s-owned/duress/signal").header("Authorization", AUTH)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"signal\":\"NONE\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.reason").value("duress-signal-refused"));
     }
 
     @Test
@@ -547,7 +682,7 @@ class RemoteBridgeOperatorControllerTest {
     @Test
     void aCloseForTheOwnSessionDelegatesAndReturns204() throws Exception {
         when(operatorService.closeSession("s-owned", OWNER))
-                .thenReturn(new SessionCloseOutcome("s-owned", true, null));
+                .thenReturn(new SessionCloseOutcome("s-owned", true, true, null));
 
         mvc.perform(post(BASE + "s-owned/close").header("Authorization", AUTH))
                 .andExpect(status().isNoContent());
@@ -558,7 +693,7 @@ class RemoteBridgeOperatorControllerTest {
     @Test
     void aCloseTheServiceRefusesIs409WithGenericReason() throws Exception {
         when(operatorService.closeSession("s-owned", OWNER))
-                .thenReturn(new SessionCloseOutcome("s-owned", false, "recording-failed"));
+                .thenReturn(new SessionCloseOutcome("s-owned", false, false, "recording-failed"));
 
         mvc.perform(post(BASE + "s-owned/close").header("Authorization", AUTH))
                 .andExpect(status().isConflict())
@@ -635,18 +770,40 @@ class RemoteBridgeOperatorControllerTest {
         PeerIdentity peer = new PeerIdentity("peer-new", Optional.of("dev"), List.of());
         when(deviceResolver.resolveConnectedPeer(any(), any(), any())).thenReturn(Optional.of(peer));
         when(operatorService.openSession(any(), any(), any(), any()))
-                .thenReturn(new SessionOpenOutcome("s-new", true, null));
+                .thenAnswer(invocation -> new SessionOpenOutcome(
+                        ((SessionRequest) invocation.getArgument(0)).sessionId(), true, null));
 
         mvc.perform(post(OPEN).header("Authorization", AUTH).contentType(MediaType.APPLICATION_JSON)
                 .content(openBody("s-new", DEVICE_UUID)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.sessionId").value("s-new"))
                 .andExpect(jsonPath("$.consentPromptSent").value(true));
 
         ArgumentCaptor<SessionRequest> captor = ArgumentCaptor.forClass(SessionRequest.class);
         verify(operatorService).openSession(captor.capture(), eq(peer), eq(TENANT), eq(OWNER));
         assertEquals(OWNER, captor.getValue().operatorSubject(), "operatorSubject must come from the AUTH identity");
         assertEquals(DEVICE_UUID, captor.getValue().deviceId());
+        assertFalse("s-new".equals(captor.getValue().sessionId()),
+                "the caller correlation id must not become the consent incarnation");
+        assertEquals(captor.getValue().sessionId(), UUID.fromString(captor.getValue().sessionId()).toString());
+    }
+
+    @Test
+    void repeatedCallerCorrelationIdStillProducesFreshServerSessionIds() throws Exception {
+        PeerIdentity peer = new PeerIdentity("peer-new", Optional.of("dev"), List.of());
+        when(deviceResolver.resolveConnectedPeer(any(), any(), any())).thenReturn(Optional.of(peer));
+        when(operatorService.openSession(any(), any(), any(), any()))
+                .thenAnswer(invocation -> new SessionOpenOutcome(
+                        ((SessionRequest) invocation.getArgument(0)).sessionId(), true, null));
+
+        mvc.perform(post(OPEN).header("Authorization", AUTH).contentType(MediaType.APPLICATION_JSON)
+                .content(openBody("caller-retry", DEVICE_UUID))).andExpect(status().isOk());
+        mvc.perform(post(OPEN).header("Authorization", AUTH).contentType(MediaType.APPLICATION_JSON)
+                .content(openBody("caller-retry", DEVICE_UUID))).andExpect(status().isOk());
+
+        ArgumentCaptor<SessionRequest> captor = ArgumentCaptor.forClass(SessionRequest.class);
+        verify(operatorService, org.mockito.Mockito.times(2))
+                .openSession(captor.capture(), eq(peer), eq(TENANT), eq(OWNER));
+        assertFalse(captor.getAllValues().get(0).sessionId().equals(captor.getAllValues().get(1).sessionId()));
     }
 
     @Test

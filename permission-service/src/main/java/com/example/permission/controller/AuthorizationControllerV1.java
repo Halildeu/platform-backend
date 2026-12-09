@@ -17,9 +17,12 @@ import com.example.permission.repository.UserRoleAssignmentRepository;
 import com.example.permission.service.AuthenticatedUserLookupService;
 import com.example.permission.service.AuthorizationQueryService;
 import com.example.permission.service.PermissionCatalogService;
+import com.example.permission.service.PermissionModulePolicy;
 import com.example.permission.service.PermissionService;
 import com.example.permission.service.AuthzVersionService;
 import com.example.permission.service.TupleSyncService;
+import com.example.commonauth.identity.AuthenticatedPrincipalResolver;
+import com.example.commonauth.identity.ResolvedUserIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.CacheControl;
@@ -44,6 +47,7 @@ public class AuthorizationControllerV1 {
 
     private final AuthorizationQueryService authorizationQueryService;
     private final AuthenticatedUserLookupService authenticatedUserLookupService;
+    private final AuthenticatedPrincipalResolver principalResolver;
     private final PermissionService permissionService;
     private final PermissionCatalogService catalogService;
     private final TupleSyncService tupleSyncService;
@@ -55,6 +59,7 @@ public class AuthorizationControllerV1 {
     public AuthorizationControllerV1(
             AuthorizationQueryService authorizationQueryService,
             AuthenticatedUserLookupService authenticatedUserLookupService,
+            AuthenticatedPrincipalResolver principalResolver,
             PermissionService permissionService,
             PermissionCatalogService catalogService,
             @org.springframework.lang.Nullable TupleSyncService tupleSyncService,
@@ -65,6 +70,7 @@ public class AuthorizationControllerV1 {
     ) {
         this.authorizationQueryService = authorizationQueryService;
         this.authenticatedUserLookupService = authenticatedUserLookupService;
+        this.principalResolver = principalResolver;
         this.permissionService = permissionService;
         this.catalogService = catalogService;
         this.tupleSyncService = tupleSyncService;
@@ -91,10 +97,21 @@ public class AuthorizationControllerV1 {
     }
 
     @GetMapping("/me")
-    @Transactional(readOnly = true)
     public ResponseEntity<AuthzMeResponseDto> getMe(@AuthenticationPrincipal Jwt jwt) {
+        // Do not wrap the complete projection in one database transaction. This request performs
+        // identity-directory and OpenFGA network calls; holding a Hikari connection while those
+        // calls are in flight exhausted the five-connection TEST pool under concurrent /authz/me
+        // traffic. Repository/service methods below already own their short read transactions.
+        // Keeping this orchestration method non-transactional preserves the same fail-closed
+        // authorization result without turning remote-call latency into database-pool starvation.
         try {
             return doGetMe(jwt);
+        } catch (ResponseStatusException ex) {
+            // board #2532 wire step: the principal resolver now surfaces distinct outcomes as
+            // typed ResponseStatusException (401/403/404/503). Rethrowing preserves the specific
+            // status — the broad RuntimeException catch below is for unexpected downstream faults
+            // only, not for the resolver's deliberate signals.
+            throw ex;
         } catch (RuntimeException ex) {
             // Codex 019dddb7 iter-42 — never return 5xx with a null body.
             // The legacy ResponseEntity.status(503).body(null) produced a
@@ -137,20 +154,28 @@ public class AuthorizationControllerV1 {
             return ResponseEntity.ok(devDto);
         }
         AuthzMeResponseDto dto = new AuthzMeResponseDto();
-        var resolvedUser = resolveAuthenticatedUser(jwt);
-        dto.setUserId(resolvedUser.responseUserId());
 
-            Long numericUserId = resolvedUser.numericUserId();
-
-            // Slice 2b (#727, Codex 019ef3ca REVISE): when the cheap guard
-            // DISTRUSTED a numeric claim and no verified id could be resolved,
-            // /authz/me MUST fail closed — it must NOT rebuild permissions /
-            // modules / superAdmin / scopes from the JWT permissions/roles
-            // claims (that is the same claim-as-authority hole this slice
-            // closes). Return an empty, non-privileged snapshot keyed to the
-            // verified subject (already set above as responseUserId).
-            if (resolvedUser.claimDistrusted() && numericUserId == null) {
-                log.warn("authz/me: distrusted userId claim with no verified identity — failing closed (empty authz).");
+        // board #2532 wire step: principal resolution now flows through the canonical
+        // AuthenticatedPrincipalResolver. The Outcome enum surfaces the distinctions the
+        // pre-existing lookup code had to guess at — most importantly it separates
+        // "directory unavailable" from "no such user", so an outage stops silently
+        // becoming a deny (that fallback is the exact defect umbrella #2530 removes).
+        AuthenticatedPrincipalResolver.Resolution resolution = principalResolver.resolve(jwt);
+        Long numericUserId;
+        switch (resolution.outcome()) {
+            case DIRECTORY_UNAVAILABLE ->
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                        "AUTHZ_DEGRADED: identity directory unavailable; retry");
+            case ACCOUNT_DISABLED ->
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "ACCOUNT_DISABLED");
+            case USER_DELETED ->
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "USER_DELETED");
+            case UNAUTHENTICATED, PROFILE_MISSING, IDENTITY_MISMATCH -> {
+                // Fail-closed but preserve the 200+empty-snapshot contract the FE already
+                // handles for the Slice 2b (#727) claim-distrusted case: the response body
+                // shape is unchanged, only the resolver reasoning is now canonical.
+                log.warn("authz/me: {} — failing closed (empty authz).", resolution.outcome());
+                dto.setUserId(fallbackResponseUserId(jwt));
                 dto.setSubscriberId(null);
                 dto.setPermissions(Set.of());
                 dto.setAllowedModules(List.of());
@@ -161,9 +186,20 @@ public class AuthorizationControllerV1 {
                 dto.setActions(Map.of());
                 dto.setReports(Map.of());
                 dto.setSuperAdmin(false);
-                dto.setAuthzVersion(authzVersionService != null ? authzVersionService.getCurrentVersion() : 0L);
+                dto.setAuthzVersion(
+                        authzVersionService != null ? authzVersionService.getCurrentVersion() : 0L);
                 return ResponseEntity.ok(dto);
             }
+            case RESOLVED -> {
+                ResolvedUserIdentity identity = resolution.identity();
+                numericUserId = identity.userId();
+                dto.setUserId(Long.toString(numericUserId));
+            }
+            default ->
+                throw new IllegalStateException(
+                        "Unhandled resolution outcome: " + resolution.outcome());
+        }
+
             // Faz 23.5 hardening (Codex thread 019e0316 iter-3 AGREE):
             // additive `subscriberId` mirrors the numeric DB user id when
             // resolution succeeds; UUID/sub fallbacks leave it null so the
@@ -188,7 +224,11 @@ public class AuthorizationControllerV1 {
             dto.setSuperAdmin(isSuperAdmin);
 
             // Scopes (existing)
-            Map<String, Set<Long>> scopeSummary = resolveScopeSummarySafely(numericUserId);
+            // board #2531: pass the verified KC sub as an alias subject — canonical
+            // /access/scope grants are stored under user:<sub>, role-derived tuples under
+            // user:<numeric>. Reading only one form silently loses the other writer's grants.
+            Map<String, Set<Long>> scopeSummary =
+                    resolveScopeSummarySafely(numericUserId, jwt.getSubject());
             List<AuthzScopeSummaryDto> scopes = scopeSummary.entrySet().stream()
                     .map(e -> new AuthzScopeSummaryDto(e.getKey(), e.getValue().stream().toList()))
                     .collect(Collectors.toList());
@@ -561,8 +601,13 @@ public class AuthorizationControllerV1 {
         // owns any positive REPORT-type grant so the projection invariant
         // below can surface a matching REPORT *module* + REPORT_VIEW
         // permission (see applyReportModuleInvariant).
-        boolean anyReportPositive = false;
-        boolean anyReportManage = false;
+        // platform-backend#1146 (Codex 01a08807 P2): the two flags are derived
+        // AFTER the alias deny-wins merge below. A raw `FINANCE_REPORTS=VIEW`
+        // next to `reports.FINANCE_REPORTS=DENY` normalises to one report_group
+        // that the tuple writer blocks; counting the raw VIEW as "positive"
+        // projected modules.REPORT=VIEW (menu shown) while OpenFGA denied the
+        // group (API 403). Per normalised key: DENY wins, MANAGE beats VIEW.
+        Map<String, com.example.permission.model.GrantType> reportGrantByKey = new LinkedHashMap<>();
 
         for (var entry : effective.entrySet()) {
             String[] parts = entry.getKey().split(":", 2);
@@ -576,12 +621,14 @@ public class AuthorizationControllerV1 {
                 case REPORT -> {
                     com.example.permission.model.GrantType reportGrant =
                             entry.getValue().grantType();
-                    if (reportGrant != com.example.permission.model.GrantType.DENY) {
-                        anyReportPositive = true;
-                        if (reportGrant == com.example.permission.model.GrantType.MANAGE) {
-                            anyReportManage = true;
-                        }
-                    }
+                    // Only the catalogued report groups collapse to one OpenFGA
+                    // object (TupleSyncService writes other REPORT keys as separate
+                    // `report` objects, so `X` and `reports.X` stay two grants there).
+                    String invariantKey = TupleSyncService.isReportGroupKey(key)
+                            ? TupleSyncService.normalizeReportGroupKey(key)
+                            : key;
+                    reportGrantByKey.merge(invariantKey, reportGrant,
+                            AuthorizationControllerV1::mergeReportGrantTypeDenyWins);
                     // R16 PR-B-2 (Codex 019e2a13 REVISE P0/P1 absorb):
                     // - Key suffix-only (reports.GROUP → GROUP) — FE
                     //   canViewReport(reportGroup) prefix'siz arıyor
@@ -607,6 +654,10 @@ public class AuthorizationControllerV1 {
         dto.setActions(actions);
         dto.setReports(reports);
 
+        boolean anyReportPositive = reportGrantByKey.values().stream()
+                .anyMatch(g -> g != com.example.permission.model.GrantType.DENY);
+        boolean anyReportManage = reportGrantByKey.values().stream()
+                .anyMatch(g -> g == com.example.permission.model.GrantType.MANAGE);
         applyReportModuleInvariant(dto, modules, anyReportPositive, anyReportManage);
     }
 
@@ -683,6 +734,21 @@ public class AuthorizationControllerV1 {
         return "DENY".equals(existing) || "DENY".equals(incoming) ? "DENY" : "ALLOW";
     }
 
+    /** Same deny-wins rule on the raw grant, keeping MANAGE over VIEW/ALLOW (#1146). */
+    private static com.example.permission.model.GrantType mergeReportGrantTypeDenyWins(
+            com.example.permission.model.GrantType existing,
+            com.example.permission.model.GrantType incoming) {
+        if (existing == com.example.permission.model.GrantType.DENY
+                || incoming == com.example.permission.model.GrantType.DENY) {
+            return com.example.permission.model.GrantType.DENY;
+        }
+        if (existing == com.example.permission.model.GrantType.MANAGE
+                || incoming == com.example.permission.model.GrantType.MANAGE) {
+            return com.example.permission.model.GrantType.MANAGE;
+        }
+        return incoming;
+    }
+
     private Map<String, List<Long>> buildScopeMap(Long userId) {
         Map<String, Set<Long>> scopeSummary = authorizationQueryService.getUserScopeSummary(userId);
         Map<String, List<Long>> result = new LinkedHashMap<>();
@@ -725,20 +791,6 @@ public class AuthorizationControllerV1 {
         return resolved;
     }
 
-    private AuthenticatedUserLookupService.ResolvedAuthenticatedUser resolveAuthenticatedUser(Jwt jwt) {
-        try {
-            return authenticatedUserLookupService.resolve(jwt);
-        } catch (RuntimeException ex) {
-            log.warn("Authz /me kullanıcı çözümleme başarısız; JWT fallback kullanılacak. cause={}", ex.getMessage());
-            return new AuthenticatedUserLookupService.ResolvedAuthenticatedUser(
-                    null,
-                    fallbackResponseUserId(jwt),
-                    fallbackEmail(jwt),
-                    false
-            );
-        }
-    }
-
     /**
      * Check if the user is an organization admin via OpenFGA.
      * Falls back to false on any error (fail-closed).
@@ -765,11 +817,16 @@ public class AuthorizationControllerV1 {
     }
 
     private Map<String, Set<Long>> resolveScopeSummarySafely(Long numericUserId) {
+        return resolveScopeSummarySafely(numericUserId, null);
+    }
+
+    /** @param kcSub verified KC subject for the same principal (board #2531); may be null */
+    private Map<String, Set<Long>> resolveScopeSummarySafely(Long numericUserId, String kcSub) {
         if (numericUserId == null) {
             return Collections.emptyMap();
         }
         try {
-            return authorizationQueryService.getUserScopeSummary(numericUserId);
+            return authorizationQueryService.getUserScopeSummary(numericUserId, kcSub);
         } catch (RuntimeException ex) {
             log.warn("Authz /me scope summary çözümleme başarısız; boş scope dönülecek. cause={}", ex.getMessage());
             return Collections.emptyMap();
@@ -878,7 +935,9 @@ public class AuthorizationControllerV1 {
             for (String role : roles) {
                 if (role != null && role.equalsIgnoreCase("admin")) {
                     for (String module : catalogService.getModuleKeys()) {
-                        upsertGrant(modules, module, "MANAGE");
+                        if (PermissionModulePolicy.allowsImplicitAdminExpansion(module)) {
+                            upsertGrant(modules, module, "MANAGE");
+                        }
                     }
                 }
             }

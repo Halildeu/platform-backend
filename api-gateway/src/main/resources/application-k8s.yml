@@ -65,6 +65,12 @@ spring:
             - Path=/schemas/**
           filters:
             - StripPrefix=1
+        # Budget planning is an isolated write domain. The path is passed
+        # verbatim; report-service and Workcube remain read-only.
+        - id: budget-service
+          uri: ${BUDGET_SERVICE_URL:http://budget-service:8101}
+          predicates:
+            - Path=/api/v1/budgets/**
         # Faz 23.6 hardening (2026-05-08): notification-orchestrator
         # `/api/v1/notify/**` requests were 404'ing at the gateway
         # because no route matched the prefix. Browser console showed
@@ -82,12 +88,21 @@ spring:
           predicates:
             - Path=/api/v1/notify/**
         # Faz 24 meeting intelligence admin surface. meeting-service owns
-        # /api/v1/admin/meetings/** including source-backed Meeting AI submit;
-        # keep the path verbatim so controller contracts stay canonical.
+        # /api/v1/admin/meetings/** including source-backed Meeting AI submit,
+        # plus the assignee-centric /api/v1/admin/my/** view (gitops#3487
+        # Görevlerim); keep paths verbatim so controller contracts stay
+        # canonical.
         - id: meeting-service-admin
           uri: ${MEETING_SERVICE_URL:http://meeting-service:8097}
           predicates:
-            - Path=/api/v1/admin/meetings/**
+            - Path=/api/v1/admin/meetings/**,/api/v1/admin/my/**
+        # Faz 35 ES-007/ES-204: authenticated Etik Speak staff surface.
+        # Public reporter routes deliberately bypass the suite gateway and use
+        # ethics-service's disjoint public filter chain.
+        - id: ethics-service-staff
+          uri: ${ETHICS_SERVICE_URL:http://ethics-service:8099}
+          predicates:
+            - Path=/api/v1/ethics/**
         # Faz 22.1.1 H2 endpoint-admin gateway routes (Codex 019e4c3f AGREE):
         # Path-segment rewrite so the gateway-public URL surface stays
         # `/api/v1/endpoint-{agent,admin,status}/**` while the downstream

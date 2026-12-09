@@ -159,6 +159,13 @@ class PermissionDataInitializerImpersonationAdminSeedTest {
                 admin, PermissionType.MODULE, "MEETING", GrantType.MANAGE));
         admin.addRolePermission(new RolePermission(
                 admin, PermissionType.MODULE, "TRANSCRIPT", GrantType.MANAGE));
+        admin.addRolePermission(new RolePermission(
+                admin, PermissionType.MODULE, "endpoint-admin", GrantType.MANAGE));
+        // Slice F (#2555 body-D): ACCESS MODULE MANAGE granule seeded onto
+        // ADMIN by buildAdminGranules() — pre-seed here so the idempotency
+        // pass stays a true no-op.
+        admin.addRolePermission(new RolePermission(
+                admin, PermissionType.MODULE, "ACCESS", GrantType.MANAGE));
         when(roleRepository.findAll()).thenReturn(List.of(admin));
 
         initializer.run();
@@ -261,6 +268,61 @@ class PermissionDataInitializerImpersonationAdminSeedTest {
                     .as("granule shortcut row must have permission_id NULL")
                     .isNull();
         }
+    }
+
+    @Test
+    void run_freshAdminRole_seedsEndpointAdminManageAndPublishesPropagationEvent() throws Exception {
+        Role admin = adminRoleWithGranuleMarker(99L);
+        when(roleRepository.findAll()).thenReturn(List.of(admin));
+
+        initializer.run();
+
+        ArgumentCaptor<RolePermission> rpCaptor = ArgumentCaptor.forClass(RolePermission.class);
+        verify(rolePermissionRepository, atLeastOnce()).save(rpCaptor.capture());
+        RolePermission endpointAdminGrant = rpCaptor.getAllValues().stream()
+                .filter(rp -> rp.getPermissionType() == PermissionType.MODULE
+                        && "endpoint-admin".equals(rp.getPermissionKey()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError(
+                        "ADMIN must get MODULE:endpoint-admin:MANAGE granule"));
+
+        assertThat(endpointAdminGrant.getGrantType()).isEqualTo(GrantType.MANAGE);
+        assertThat(endpointAdminGrant.getRole()).isSameAs(admin);
+        assertThat(endpointAdminGrant.getPermission()).isNull();
+        verify(eventPublisher).publishEvent(argThat((Object event) ->
+                event instanceof RoleChangeEvent rce
+                        && rce.roleId() != null
+                        && rce.roleId() == 99L));
+    }
+
+    @Test
+    void run_freshAdminRole_doesNotAutoSeedInterviewEvidence() throws Exception {
+        Role admin = adminRoleWithGranuleMarker(99L);
+        when(roleRepository.findAll()).thenReturn(List.of(admin));
+
+        initializer.run();
+
+        ArgumentCaptor<RolePermission> rpCaptor = ArgumentCaptor.forClass(RolePermission.class);
+        verify(rolePermissionRepository, atLeastOnce()).save(rpCaptor.capture());
+        assertThat(rpCaptor.getAllValues())
+                .as("INTERVIEW_EVIDENCE is explicit opt-in and must not be inherited by ADMIN")
+                .noneMatch(rp -> rp.getPermissionType() == PermissionType.MODULE
+                        && "INTERVIEW_EVIDENCE".equals(rp.getPermissionKey()));
+    }
+
+    @Test
+    void run_freshAdminRole_doesNotAutoSeedFullAts() throws Exception {
+        Role admin = adminRoleWithGranuleMarker(99L);
+        when(roleRepository.findAll()).thenReturn(List.of(admin));
+
+        initializer.run();
+
+        ArgumentCaptor<RolePermission> rpCaptor = ArgumentCaptor.forClass(RolePermission.class);
+        verify(rolePermissionRepository, atLeastOnce()).save(rpCaptor.capture());
+        assertThat(rpCaptor.getAllValues())
+                .as("ATS is explicit opt-in and must not be inherited by ADMIN")
+                .noneMatch(rp -> rp.getPermissionType() == PermissionType.MODULE
+                        && "ATS".equals(rp.getPermissionKey()));
     }
 
     // ---------- helpers ----------

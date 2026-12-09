@@ -1,6 +1,7 @@
 package com.example.permission.service;
 
 import com.example.permission.dto.v1.PermissionCatalogDto.ModuleCatalogItem;
+import com.example.permission.dto.v1.PermissionCatalogDto.ActionCatalogItem;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -85,6 +86,47 @@ class PermissionCatalogServiceModulesTest {
         assertThat(transcript.label()).isEqualTo("Transkript");
         assertThat(transcript.levels()).containsExactly("VIEW", "MANAGE");
         assertThat(service.getModuleKeys()).contains("TRANSCRIPT");
+    }
+
+    @Test
+    void catalogExposesInterviewEvidenceAsExactOptInModule() {
+        ModuleCatalogItem interviewEvidence = module("INTERVIEW_EVIDENCE")
+                .orElseThrow(() -> new AssertionError(
+                        "INTERVIEW_EVIDENCE module missing from catalog"));
+
+        assertThat(interviewEvidence.label()).isEqualTo("Mülakat Kanıtı");
+        assertThat(interviewEvidence.levels()).containsExactly("VIEW", "MANAGE");
+        assertThat(service.getModuleKeys())
+                .contains("INTERVIEW_EVIDENCE")
+                .doesNotContain("interview_evidence", "interview-evidence");
+    }
+
+    @Test
+    void catalogExposesFullAtsAsSeparateExactOptInModule() {
+        ModuleCatalogItem ats = module("ATS")
+                .orElseThrow(() -> new AssertionError("ATS module missing from catalog"));
+
+        assertThat(ats.label()).isEqualTo("Aday Takip Sistemi");
+        assertThat(ats.levels()).containsExactly("VIEW", "MANAGE");
+        assertThat(service.getModuleKeys())
+                .contains("ATS", "INTERVIEW_EVIDENCE")
+                .doesNotContain("ats", "FULL_ATS");
+    }
+
+    @Test
+    void catalogExposesFullAtsActionsWithoutCollapsingRetentionIntoManage() {
+        List<ActionCatalogItem> atsActions = service.getCatalog().actions().stream()
+                .filter(action -> "ATS".equals(action.module()))
+                .toList();
+
+        assertThat(atsActions).extracting(ActionCatalogItem::key)
+                .containsExactly(
+                        "ATS_JOB_MANAGE",
+                        "ATS_APPLICATION_MANAGE",
+                        "ATS_INTERVIEW_MANAGE",
+                        "ATS_OFFER_MANAGE",
+                        "ATS_RETENTION_EXECUTE");
+        assertThat(atsActions).allMatch(ActionCatalogItem::deniable);
     }
 
     @Test

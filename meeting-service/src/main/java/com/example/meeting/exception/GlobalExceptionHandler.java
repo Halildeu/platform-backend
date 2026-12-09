@@ -11,11 +11,15 @@ import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.authorization.AuthorizationDeniedException;
 import org.springframework.validation.BindingResult;
+import org.springframework.context.MessageSourceResolvable;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
@@ -55,6 +59,26 @@ public class GlobalExceptionHandler {
                 .toList();
         return build(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "Validation failed", fieldErrors);
     }
+    // Slice E (#2555) — Spring 6.1+ splits validation cascade errors on
+    // @Valid @RequestParam / @PathVariable into HandlerMethodValidationException
+    // instead of MethodArgumentNotValidException. Without an explicit
+    // handler these fall through Exception.class → 500 even though they
+    // are client-side input violations. Sektör standardı: 400 + fieldErrors.
+    @ExceptionHandler(HandlerMethodValidationException.class)
+    public ResponseEntity<ErrorResponse> handleHandlerMethodValidation(HandlerMethodValidationException ex) {
+        List<FieldError> fieldErrors = ex.getAllValidationResults().stream()
+                .flatMap(result -> {
+                    String rawField = result.getMethodParameter().getParameterName();
+                    if (rawField == null) rawField = "arg" + result.getMethodParameter().getParameterIndex();
+                    final String field = rawField;
+                    return result.getResolvableErrors().stream()
+                            .map(MessageSourceResolvable::getDefaultMessage)
+                            .map(msg -> new FieldError(field, msg == null ? "invalid" : msg));
+                })
+                .toList();
+        return build(HttpStatus.BAD_REQUEST, "VALIDATION_ERROR", "Validation failed", fieldErrors);
+    }
+
 
     @ExceptionHandler(NoResourceFoundException.class)
     public ResponseEntity<ErrorResponse> handleNotFound(NoResourceFoundException ex) {
@@ -103,6 +127,17 @@ public class GlobalExceptionHandler {
     }
 
     /**
+     * Missing required {@code @RequestHeader} (e.g. the analysis-result ingestion
+     * {@code Idempotency-Key}) → 400, not 500.
+     */
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    public ResponseEntity<ErrorResponse> handleMissingRequestHeader(
+            MissingRequestHeaderException ex) {
+        String message = "Missing required header '" + ex.getHeaderName() + "'.";
+        return build(HttpStatus.BAD_REQUEST, "MISSING_HEADER", message);
+    }
+
+    /**
      * Concurrent writers race on the same row (JPA {@code @Version}
      * mismatch) → 409 so the UI can refresh and retry.
      */
@@ -112,6 +147,13 @@ public class GlobalExceptionHandler {
         log.warn("optimistic lock race: {}", ex.getMessage());
         return build(HttpStatus.CONFLICT, "concurrent_modification",
                 "This record was modified concurrently. Refresh and retry.");
+    }
+
+    /** Method-security denials occur inside MVC and must retain 403 semantics. */
+    @ExceptionHandler(AuthorizationDeniedException.class)
+    public ResponseEntity<ErrorResponse> handleAuthorizationDenied(
+            AuthorizationDeniedException ex) {
+        return build(HttpStatus.FORBIDDEN, "FORBIDDEN", "Access denied.");
     }
 
     @ExceptionHandler(Exception.class)

@@ -8,6 +8,14 @@ spring:
     url: ${SPRING_DATASOURCE_URL:${MEETING_DB_URL:jdbc:postgresql://localhost:5432/meeting}}
     username: ${SPRING_DATASOURCE_USERNAME:${MEETING_DB_USERNAME:postgres}}
     password: ${SPRING_DATASOURCE_PASSWORD:${MEETING_DB_PASSWORD:postgres}}
+  data:
+    redis:
+      host: ${MEETING_REDIS_HOST:localhost}
+      port: ${MEETING_REDIS_PORT:6379}
+      username: ${MEETING_REDIS_USERNAME:}
+      password: ${MEETING_REDIS_PASSWORD:}
+      ssl:
+        enabled: ${MEETING_REDIS_SSL_ENABLED:false}
   jpa:
     hibernate:
       ddl-auto: none
@@ -38,13 +46,27 @@ eureka:
     instance-id: ${spring.application.name}:${eureka.instance.hostname}:${server.port}
 
 security:
+  analysis-job-capability:
+    hmac-secret: ${ANALYSIS_JOB_CAPABILITY_HMAC_SECRET:}
+    issuer: ${ANALYSIS_JOB_CAPABILITY_ISSUER:transcript-service}
+    audience: ${ANALYSIS_JOB_CAPABILITY_AUDIENCE:meeting-service}
+    client-id: ${ANALYSIS_JOB_CAPABILITY_CLIENT_ID:meeting-ai}
+    max-ttl: ${ANALYSIS_JOB_CAPABILITY_MAX_TTL:PT5M}
   jwt:
     audience: ${SECURITY_JWT_AUDIENCE:meeting-service,frontend,account,serban-web}
     allowed-client-ids: ${SECURITY_AUTH_ALLOWED_CLIENT_IDS:frontend,admin-cli,serban-web,account}
 
 meeting:
+  analysis-ingestion:
+    generated-at-future-skew: ${MEETING_ANALYSIS_GENERATED_AT_FUTURE_SKEW:PT2M}
   tenant:
     local-default-tenant-id: ${MEETING_LOCAL_DEFAULT_TENANT_ID:00000000-0000-0000-0000-000000000001}
+  authz:
+    object-principal:
+      # Migration-only switches. Production defaults remain fail-closed on the
+      # stable OIDC subject; GitOps may enable these for a bounded rollback window.
+      legacy-user-id-fallback-enabled: ${MEETING_AUTHZ_LEGACY_USER_ID_FALLBACK_ENABLED:false}
+      legacy-user-id-dual-write-enabled: ${MEETING_AUTHZ_LEGACY_USER_ID_DUAL_WRITE_ENABLED:false}
   ai:
     enabled: ${MEETING_AI_ENABLED:false}
     base-url: ${MEETING_AI_BASE_URL:http://localhost:18080}
@@ -56,8 +78,84 @@ meeting:
     cleanup-cron: ${MEETING_RETENTION_CLEANUP_CRON:0 31 2 * * *}
     cleanup-batch-size: ${MEETING_RETENTION_CLEANUP_BATCH_SIZE:1000}
     cleanup-max-batches-per-run: ${MEETING_RETENTION_CLEANUP_MAX_BATCHES_PER_RUN:100}
+  session-erasure:
+    enabled: ${MEETING_SESSION_ERASURE_ENABLED:false}
+    scheduling-enabled: ${MEETING_SESSION_ERASURE_SCHEDULING_ENABLED:true}
+    transcript-service-base-url: ${MEETING_SESSION_ERASURE_TRANSCRIPT_URL:http://transcript-service:8098}
+    token-url: ${MEETING_SESSION_ERASURE_TOKEN_URL:http://auth-service:8088/oauth2/token}
+    client-id: ${MEETING_SESSION_ERASURE_CLIENT_ID:meeting-service}
+    client-secret: ${MEETING_SESSION_ERASURE_CLIENT_SECRET:}
+    connect-timeout-millis: ${MEETING_SESSION_ERASURE_CONNECT_TIMEOUT_MS:2000}
+    response-timeout-millis: ${MEETING_SESSION_ERASURE_RESPONSE_TIMEOUT_MS:10000}
+    poll-delay-ms: ${MEETING_SESSION_ERASURE_POLL_DELAY_MS:5000}
+    batch-size: ${MEETING_SESSION_ERASURE_BATCH_SIZE:25}
+    lease-duration: ${MEETING_SESSION_ERASURE_LEASE_DURATION:PT1M}
+    retry-delay: ${MEETING_SESSION_ERASURE_RETRY_DELAY:PT30S}
+    held-retry-delay: ${MEETING_SESSION_ERASURE_HELD_RETRY_DELAY:PT5M}
+    owner: ${MEETING_SESSION_ERASURE_OWNER:}
+  transcript-read:
+    # Separate activation gate from the deletion worker. The token requests
+    # only transcript:canonical:read and never the capability-issue permission.
+    enabled: ${MEETING_TRANSCRIPT_READ_ENABLED:false}
+    transcript-service-base-url: ${MEETING_TRANSCRIPT_READ_SERVICE_URL:http://transcript-service:8098}
+    token-url: ${MEETING_TRANSCRIPT_READ_TOKEN_URL:http://auth-service:8088/oauth2/token}
+    client-id: ${MEETING_TRANSCRIPT_READ_CLIENT_ID:meeting-service}
+    client-secret: ${MEETING_TRANSCRIPT_READ_CLIENT_SECRET:${MEETING_SESSION_ERASURE_CLIENT_SECRET:}}
+    connect-timeout-millis: ${MEETING_TRANSCRIPT_READ_CONNECT_TIMEOUT_MS:2000}
+    response-timeout-millis: ${MEETING_TRANSCRIPT_READ_RESPONSE_TIMEOUT_MS:10000}
+  # Faz 24 Görevler (gitops#3507): server-side assignee resolution.
+  assignee-directory:
+    enabled: false
+    user-service-base-url: http://user-service:8089
+    token-url: http://auth-service:8088/oauth2/token
+    client-id: meeting-service
+    client-secret: ""
+    connect-timeout-millis: 2000
+    response-timeout-millis: 10000
+  notify:
+    # Faz 24 Görevler dilim-4b: assignment / hand-over intents to notification-orchestrator.
+    enabled: false
+    orchestrator-base-url: http://notification-orchestrator:8089
+    token-url: http://auth-service:8088/oauth2/token
+    client-id: meeting-service
+    client-secret: ""
+    subject-issuer: ""
+    locale: tr-TR
+    channel: in-app
+    connect-timeout-millis: 2000
+    response-timeout-millis: 10000
+  events:
+    redis:
+      # Publisher + poller form one rollout unit. Both are default-off and a
+      # mismatch fails startup before any retry budget can be consumed.
+      enabled: ${MEETING_EVENTS_REDIS_ENABLED:false}
+      stream-key: ${MEETING_EVENTS_REDIS_STREAM_KEY:meeting:events}
+    outbox:
+      poller:
+        enabled: ${MEETING_EVENTS_OUTBOX_POLLER_ENABLED:false}
+      scheduling-enabled: ${MEETING_EVENTS_OUTBOX_SCHEDULING_ENABLED:true}
+      poll-delay-ms: ${MEETING_EVENTS_OUTBOX_POLL_DELAY_MS:5000}
+      batch-size: ${MEETING_EVENTS_OUTBOX_BATCH_SIZE:100}
+      lease-duration-ms: ${MEETING_EVENTS_OUTBOX_LEASE_DURATION_MS:60000}
+      max-attempts: ${MEETING_EVENTS_OUTBOX_MAX_ATTEMPTS:8}
+      owner: ${MEETING_EVENTS_OUTBOX_OWNER:}
+  internal:
+    # ai#244 BE-1b — auth-service SERVICE-token trust for the internal
+    # analysis-result ingestion path (/api/v1/internal/meetings/**). A BLANK
+    # jwk-set-uri ⇒ FAIL-CLOSED: the secondary (service) JWT decoder is not
+    # built, no service-issuer token can decode, and the SVC_ authority the
+    # internal chain requires is never minted. Client IDs are an exact CSV
+    # allowlist; a blank list while JWKS is enabled fails application startup.
+    service-jwt:
+      jwk-set-uri: ${MEETING_INTERNAL_SERVICE_JWT_JWK_SET_URI:}
+      issuer: ${MEETING_INTERNAL_SERVICE_JWT_ISSUER:auth-service}
+      audience: ${MEETING_INTERNAL_SERVICE_JWT_AUDIENCE:meeting-service}
+      client-ids: ${MEETING_INTERNAL_SERVICE_JWT_CLIENT_IDS:}
 
 management:
+  health:
+    redis:
+      enabled: ${MEETING_REDIS_HEALTH_ENABLED:false}
   endpoints:
     web:
       exposure:

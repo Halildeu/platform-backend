@@ -33,11 +33,13 @@ import com.example.endpointadmin.remoteaccess.bridge.orchestrator.PeerEvidencePa
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.PeerEvidenceParserFactory;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.PeerTrustLedger;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeAgentErrorLedger;
+import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeHeartbeatLossProbeService;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeNegativeProbeService;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSessionStore;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.SessionDeviceTrustVerifier;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.SessionDeviceTrustVerifierFactory;
+import com.example.endpointadmin.remoteaccess.bridge.orchestrator.SessionDuressSignalStore;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.TrustEvidenceAssembler;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.SessionDeviceTrustVerifierFactory.DeviceKeyRealVerifierDependencies;
 import com.example.endpointadmin.remoteaccess.bridge.server.viewonly.LiveOnlyViewDataPlaneHandler;
@@ -49,12 +51,14 @@ import com.example.endpointadmin.remoteaccess.bridge.server.viewonly.ViewOnlyStr
 import com.example.endpointadmin.remoteaccess.bridge.server.viewonly.ViewOnlyViewerRegistry;
 import com.example.endpointadmin.repository.EndpointMachineCertRepository;
 import com.example.endpointadmin.repository.EndpointTpmDeviceBindingRepository;
+import com.example.endpointadmin.remoteaccess.policy.RemoteViewSessionPolicyResolver;
 import com.example.endpointadmin.tpmattest.TpmEkChainValidator;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -68,8 +72,13 @@ import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import java.security.PrivateKey;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import static com.example.endpointadmin.remoteaccess.RemoteAccessMetrics.BRIDGE_CONTROL_STREAMS_CONNECTED;
 
@@ -158,8 +167,23 @@ public class RemoteBridgeServerConfig {
     }
 
     @Bean
-    public ControlStreamRegistry remoteBridgeControlStreamRegistry() {
-        return new ControlStreamRegistry();
+    public ControlStreamRegistry remoteBridgeControlStreamRegistry(
+            @Qualifier("remoteBridgeKillAckScheduler") ScheduledExecutorService killAckScheduler,
+            DurableRemoteBridgeAuditSink remoteBridgeDurableAuditSink,
+            RemoteBridgeServerProperties properties,
+            @Value("${remote-bridge.operator-kill-ack.timeout-millis:5000}") long killAckTimeoutMillis,
+            @Value("${remote-bridge.operator-kill-ack.future-clock-skew-millis:30000}")
+                    long killAckFutureClockSkewMillis) {
+        return new ControlStreamRegistry(killAckScheduler, remoteBridgeDurableAuditSink,
+                System::currentTimeMillis, killAckTimeoutMillis, killAckFutureClockSkewMillis,
+                applicationControlFreshnessMillis(properties.heartbeatIntervalMillis()));
+    }
+
+    private static long applicationControlFreshnessMillis(long heartbeatIntervalMillis) {
+        if (heartbeatIntervalMillis <= 0L) {
+            return 0L;
+        }
+        return Math.multiplyExact(heartbeatIntervalMillis, 3L);
     }
 
     /**
@@ -192,6 +216,15 @@ public class RemoteBridgeServerConfig {
         });
     }
 
+    @Bean(destroyMethod = "shutdownNow")
+    public ScheduledExecutorService remoteBridgeKillAckScheduler() {
+        return Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "remote-bridge-kill-ack");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
     /**
      * Faz 22.6 T-4a-ii slice-2c — the inbound-audit sink for the BrokerControlPlane. The control plane's
      * agent-event audit (hello-verified / consent / local-abort) is BEST-EFFORT (a record failure must never
@@ -205,6 +238,16 @@ public class RemoteBridgeServerConfig {
         org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger("remote-bridge.audit.inbound");
         return event -> log.info("remote-bridge inbound audit: session={} type={} ts={}",
                 event.sessionId(), event.eventType(), event.epochMillis());
+    }
+
+    @Bean(destroyMethod = "shutdownNow")
+    public ExecutorService remoteBridgeInboundAuditExecutor() {
+        return new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(1_024), runnable -> {
+                    Thread thread = new Thread(runnable, "remote-bridge-inbound-audit");
+                    thread.setDaemon(true);
+                    return thread;
+                }, new ThreadPoolExecutor.AbortPolicy());
     }
 
     @Bean
@@ -224,21 +267,26 @@ public class RemoteBridgeServerConfig {
                                                        RemoteBridgeSessionStore store,
                                                        @Qualifier("remoteBridgeInboundAuditSink")
                                                        RemoteBridgeAuditSink auditSink,
+                                                       @Qualifier("remoteBridgeInboundAuditExecutor")
+                                                       Executor auditExecutor,
                                                        RemoteBridgeAgentErrorLedger agentErrorLedger,
                                                        DeviceKeyChallengeStore remoteBridgeDeviceKeyChallengeStore,
                                                        TpmDeviceKeySessionEvidenceStore
                                                                remoteBridgeDeviceKeySessionEvidenceStore,
-                                                       ViewOnlySessionLifecycle remoteBridgeViewOnlySessionLifecycle) {
+                                                       ViewOnlySessionLifecycle remoteBridgeViewOnlySessionLifecycle,
+                                                       ControlStreamRegistry remoteBridgeControlStreamRegistry) {
         // pin the BEST-EFFORT inbound sink explicitly: slice-3c adds a second RemoteBridgeAuditSink bean (the
         // DURABLE broker recorder) — the control plane's inbound audit must stay the best-effort log sink, so
         // a durable-write failure can never make it ignore a consent denial / kill (the safe outcome proceeds).
         // The device-key stores wire the #548 step-5 consumer; until the step-5b issuance lands no challenge
         // exists to consume, so the path is inert (fail-closed) even though the stores are present.
         BrokerControlPlane controlPlane = new BrokerControlPlane(ledger, store, auditSink, System::currentTimeMillis,
-                agentErrorLedger, remoteBridgeDeviceKeyChallengeStore, remoteBridgeDeviceKeySessionEvidenceStore);
+                agentErrorLedger, remoteBridgeDeviceKeyChallengeStore, remoteBridgeDeviceKeySessionEvidenceStore,
+                auditExecutor);
         // #1580 — agent-driven terminals (consent-denied / local-abort / indicator-lost) must also terminate the
         // VIEW_ONLY surface, so a stale authorization never keeps fanning frames out after the user pulls consent.
         controlPlane.configureViewOnlyLifecycle(remoteBridgeViewOnlySessionLifecycle);
+        controlPlane.configureControlStreamRegistry(remoteBridgeControlStreamRegistry);
         return controlPlane;
     }
 
@@ -306,6 +354,7 @@ public class RemoteBridgeServerConfig {
             DurableRemoteBridgeAuditSink remoteBridgeDurableAuditSink,
             @Value("${remote-bridge.broker.policy-version:rb-pilot-v1}") String policyVersion,
             @Value("${remote-bridge.broker.permit-ttl-millis:60000}") long permitTtlMillis,
+            @Value("${remote-bridge.broker.view-only-permit-ttl-millis:0}") long viewOnlyPermitTtlMillis,
             @Value("${remote-bridge.broker.enrollment-backed-crypto-identity-pilot-risk-accepted:false}")
                     boolean enrollmentBackedCryptoIdentityPilotRiskAccepted) {
         boolean productionLike = isProductionLike(environment);
@@ -316,7 +365,7 @@ public class RemoteBridgeServerConfig {
         RemoteSessionPolicyEngine policyEngine = enrollmentBackedCryptoIdentityPilotRiskAccepted
                 ? RemoteSessionPolicyEngine.PILOT_ENROLLMENT_BACKED : RemoteSessionPolicyEngine.PILOT;
         return new RemoteBridgeBroker(true, policyEngine, remoteBridgePermitSigner,
-                remoteBridgeDurableAuditSink, policyVersion, permitTtlMillis);
+                remoteBridgeDurableAuditSink, policyVersion, permitTtlMillis, viewOnlyPermitTtlMillis);
     }
 
     /**
@@ -386,8 +435,15 @@ public class RemoteBridgeServerConfig {
      * named-roster / attended-only / IT-owned pilot.
      */
     @Bean
+    public SessionDuressSignalStore remoteBridgeSessionDuressSignalStore(
+            @Value("${remote-bridge.duress.signal-ttl-millis:120000}") long signalTtlMillis) {
+        return new SessionDuressSignalStore(signalTtlMillis);
+    }
+
+    @Bean
     public TrustEvidenceAssembler.DuressSignalSource remoteBridgeDuressSignalSource(
             Environment environment,
+            SessionDuressSignalStore remoteBridgeSessionDuressSignalStore,
             @Value("${remote-bridge.duress.source-type:AMBIGUOUS_UNTIL_WIRED}") String duressSourceType,
             @Value("${remote-bridge.duress.pilot-risk-accepted:false}") boolean duressPilotRiskAccepted) {
         // disabling the human-protection kill is forbidden in a prod-like profile (Codex REVISE) — even with
@@ -395,7 +451,7 @@ public class RemoteBridgeServerConfig {
         boolean productionLike = isProductionLike(environment);
         return DuressSignalSourceFactory.create(
                 DuressSignalSourceFactory.SourceType.valueOf(duressSourceType), duressPilotRiskAccepted,
-                productionLike);
+                productionLike, remoteBridgeSessionDuressSignalStore);
     }
 
     /**
@@ -564,12 +620,14 @@ public class RemoteBridgeServerConfig {
             RemoteBridgeBroker remoteBridgeBroker,
             ControlStreamRegistry remoteBridgeControlStreamRegistry,
             DurableRemoteBridgeAuditSink remoteBridgeDurableAuditSink,
+            SessionDuressSignalStore remoteBridgeSessionDuressSignalStore,
             DeviceKeyChallengeStore remoteBridgeDeviceKeyChallengeStore,
             TpmDeviceKeySessionEvidenceStore remoteBridgeDeviceKeySessionEvidenceStore,
             @Value("${remote-bridge.consent-prompt-ttl-millis:120000}") long consentPromptTtlMillis,
             @Value("${remote-bridge.device-trust.verifier:FAIL_CLOSED}") String deviceTrustVerifierType,
             @Value("${remote-bridge.device-trust.device-key-session.challenge-ttl-millis:180000}")
-                    long deviceKeyChallengeTtlMillis) {
+                    long deviceKeyChallengeTtlMillis,
+            ObjectProvider<RemoteViewSessionPolicyResolver> sessionPolicyResolverProvider) {
         // Faz 22.6 #548 step-5b — derive issuance ON exactly when the canonical TPM-native (REAL) verifier is the
         // active device-trust basis, so there is NO config gap (REAL verifier on ⇒ challenges issued) and non-REAL
         // deployments emit no challenges agents would not answer. The challenge TTL MUST exceed the consent-prompt
@@ -582,12 +640,17 @@ public class RemoteBridgeServerConfig {
         RemoteBridgeOperatorService service = new RemoteBridgeOperatorService(remoteBridgeSessionStore,
                 remoteBridgeTrustEvidenceAssembler, remoteBridgeBroker, remoteBridgeControlStreamRegistry,
                 remoteBridgeDurableAuditSink, System::currentTimeMillis, consentPromptTtlMillis,
+                remoteBridgeSessionDuressSignalStore,
                 remoteBridgeDeviceKeyChallengeStore, remoteBridgeDeviceKeySessionEvidenceStore,
                 deviceKeySessionEnabled, deviceKeyChallengeTtlMillis);
         // #1580 — record a VIEW_ONLY stream authorization on permit push, terminate (revoke + close viewers) on
         // every operator-driven session terminal.
         service.configureViewOnlyStreamAuthorization(remoteBridgeViewOnlySessionLifecycle,
                 properties.viewOnly().streamAuthorizationTtlMillis());
+        RemoteViewSessionPolicyResolver sessionPolicyResolver = sessionPolicyResolverProvider.getIfAvailable();
+        if (sessionPolicyResolver != null) {
+            service.configureSessionPolicyResolver(sessionPolicyResolver);
+        }
         return service;
     }
 
@@ -600,6 +663,26 @@ public class RemoteBridgeServerConfig {
             @Value("${remote-bridge.negative-probes.observation-timeout-millis:3000}") long observationTimeoutMillis) {
         return new RemoteBridgeNegativeProbeService(remoteBridgeControlStreamRegistry, remoteBridgePermitSigner,
                 remoteBridgeAgentErrorLedger, System::currentTimeMillis, permitTtlMillis, observationTimeoutMillis);
+    }
+
+    @Bean
+    @ConditionalOnExpression("'${remote-bridge.operator-rest.enabled:false}' == 'true' "
+            + "&& '${remote-bridge.heartbeat-loss-probes.enabled:false}' == 'true'")
+    public RemoteBridgeHeartbeatLossProbeService remoteBridgeHeartbeatLossProbeService(
+            ControlStreamRegistry remoteBridgeControlStreamRegistry,
+            RemoteBridgeSessionStore remoteBridgeSessionStore,
+            MeterRegistry meterRegistry,
+            Environment environment,
+            @Value("${remote-bridge.heartbeat-loss-probes.suppression-millis:45000}") long suppressionMillis,
+            @Value("${remote-bridge.heartbeat-loss-probes.observation-timeout-millis:50000}")
+                    long observationTimeoutMillis) {
+        if (isProductionLike(environment)) {
+            throw new IllegalStateException(
+                    "remote-bridge heartbeat-loss probes are forbidden in a production-like profile");
+        }
+        return new RemoteBridgeHeartbeatLossProbeService(remoteBridgeControlStreamRegistry,
+                remoteBridgeSessionStore, meterRegistry, System::currentTimeMillis,
+                suppressionMillis, observationTimeoutMillis);
     }
 
     /**
@@ -701,12 +784,17 @@ public class RemoteBridgeServerConfig {
     @Bean
     public RemoteBridgeConnectService remoteBridgeConnectService(RemoteBridgeServerProperties properties,
                                                                  ControlStreamRegistry registry,
+                                                                 @Qualifier("remoteBridgeHeartbeatScheduler")
                                                                  ScheduledExecutorService heartbeatScheduler,
                                                                  BrokerControlPlane controlPlane,
                                                                  DataPlaneHandler remoteBridgeDataPlane,
                                                                  MeterRegistry meterRegistry) {
         Gauge.builder(BRIDGE_CONTROL_STREAMS_CONNECTED, registry, ControlStreamRegistry::connectedCount)
                 .description("Live authenticated remote-bridge CONTROL streams registered by the broker.")
+                .register(meterRegistry);
+        Gauge.builder("remote_access_bridge_operator_kill_ack_audit_failure_latched", registry,
+                        value -> value.operatorKillAckAuditFailureLatched() ? 1.0d : 0.0d)
+                .description("1 when any durable operator KILL ACK outcome write failed during this pod lifetime.")
                 .register(meterRegistry);
         return new RemoteBridgeConnectService(registry, controlPlane, remoteBridgeDataPlane, meterRegistry,
                 heartbeatScheduler, properties.heartbeatIntervalMillis(), properties.maxDataFrameBytes(),

@@ -6,6 +6,7 @@ import com.example.endpointadmin.remoteaccess.OperatorStepUpVerifier.StepUpVerif
 import com.example.endpointadmin.remoteaccess.ApprovedRemoteScriptCatalog;
 import com.example.endpointadmin.remoteaccess.ApprovedRemoteScriptCatalog.PreparedScript;
 import com.example.endpointadmin.remoteaccess.ApprovedRemoteScriptCatalog.ResolutionStatus;
+import com.example.endpointadmin.remoteaccess.DuressResponsePolicy.DuressSignal;
 import com.example.endpointadmin.remoteaccess.RemoteOperation;
 import com.example.endpointadmin.remoteaccess.RemoteOperationCatalog;
 import com.example.endpointadmin.remoteaccess.RemoteOperationCatalog.Entry;
@@ -21,6 +22,7 @@ import com.example.endpointadmin.remoteaccess.bridge.orchestrator.OperatorStepUp
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.OperatorOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionCloseOutcome;
+import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionDuressSignalOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeOperatorService.SessionOpenOutcome;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSession;
 import com.example.endpointadmin.remoteaccess.bridge.orchestrator.RemoteBridgeSessionStore;
@@ -29,6 +31,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -153,9 +156,10 @@ public class RemoteBridgeOperatorController {
      * Open an ATTENDED session to a device the operator's OWN tenant owns: resolve the verified connected peer
      * ({@link ConnectedDeviceResolver}), then drive the broker's consent flow. The operator subject AND tenant
      * come from the AUTHENTICATED identity, never the body — the body only names the target device + reason +
-     * capabilities. This is the path-LESS create (no {@code {sessionId}}); the operator-supplied sessionId is
-     * the new session's id — a duplicate is REFUSED (not idempotent-success), and it cannot target another
-     * operator's session.
+     * capabilities. This is the path-LESS create (no {@code {sessionId}}). The body sessionId remains a bounded
+     * request correlation value for backward-compatible validation, but it is never the authority-bearing session
+     * incarnation: the broker generates a fresh UUID for every accepted create. A broker restart therefore cannot
+     * make an old consent result address a later session through a caller-reused id.
      *
      * <p><b>Full request-shape validation BEFORE the resolver (Codex REVISE):</b> every malformed input (a bad
      * subject, a non-canonical/invalid id, a missing/non-pilot/null capability) is rejected before
@@ -184,6 +188,9 @@ public class RemoteBridgeOperatorController {
         if (body == null) {
             return ResponseEntity.badRequest().build();
         }
+        if (!WireContract.isValidId(body.sessionId())) {
+            return ResponseEntity.badRequest().build();
+        }
         UUID deviceId = parseUuidOrNull(body.deviceId());
         if (deviceId == null) {
             return ResponseEntity.badRequest().build(); // a missing/blank/malformed client deviceId is a bad request
@@ -196,7 +203,8 @@ public class RemoteBridgeOperatorController {
         }
         // build with the AUTHENTICATED subject + the CANONICAL device id (never the raw body id), then validate
         // the WHOLE request-shape before the resolver so a malformed request can never probe device state
-        SessionRequest sessionRequest = new SessionRequest(body.sessionId(), deviceId.toString(),
+        String serverSessionId = UUID.randomUUID().toString();
+        SessionRequest sessionRequest = new SessionRequest(serverSessionId, deviceId.toString(),
                 identity.operatorSubject(), body.reason(), capabilities);
         if (!WireContract.isValid(sessionRequest)) {
             return ResponseEntity.badRequest().build(); // invalid sessionId / shape — fail-closed before the resolver
@@ -217,6 +225,31 @@ public class RemoteBridgeOperatorController {
             return ResponseEntity.unprocessableEntity().body(new RejectedResponse("open-session-refused"));
         }
         return ResponseEntity.ok(new OpenSessionResponse(outcome.sessionId(), outcome.consentPromptSent()));
+    }
+
+    /** Read-only lifecycle metadata; this snapshot is never an operation permit or approval. */
+    @GetMapping("/sessions/{sessionId}")
+    public ResponseEntity<?> sessionStatus(@PathVariable String sessionId, HttpServletRequest request) {
+        OperatorIdentity identity = authenticate(request);
+        if (!identity.isAuthenticated()) {
+            return unauthenticated();
+        }
+        Optional<RemoteBridgeSession> owned = ownedSession(sessionId, identity);
+        if (owned.isEmpty()) {
+            return notFound();
+        }
+        RemoteBridgeSession session = owned.get();
+        // Use the same monitor as consent and lifecycle writes; never combine two different states.
+        synchronized (session) {
+            long now = clock.getAsLong();
+            var state = session.state();
+            var lease = session.lease();
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(new SessionStatusResponse(
+                    session.sessionId(), session.deviceId(), state.name(), state.isTerminal(),
+                    !state.isTerminal() && lease.isActive(now), lease.expiryEpochMillis(),
+                    session.promptExpiryEpochMillis(), session.stepUpStrength().name(),
+                    session.lastStepUpEpochMillis(), now));
+        }
     }
 
     /** Explicitly close the operator's own attended session once the approved operation flow is finished. */
@@ -275,6 +308,30 @@ public class RemoteBridgeOperatorController {
         // verified yes/no + achieved strength only — the internal Verdict (why it failed) is never an oracle
         return ResponseEntity.ok(new VerifyResponse(
                 verification.isVerified(), verification.achievedStrength().name()));
+    }
+
+    /** Record the operator-channel duress classification for this owned active session. */
+    @PostMapping("/sessions/{sessionId}/duress/signal")
+    public ResponseEntity<?> recordDuressSignal(@PathVariable String sessionId,
+                                                @RequestBody(required = false) DuressSignalRequest body,
+                                                HttpServletRequest request) {
+        OperatorIdentity identity = authenticate(request);
+        if (!identity.isAuthenticated()) {
+            return unauthenticated();
+        }
+        if (ownedSession(sessionId, identity).isEmpty()) {
+            return notFound();
+        }
+        DuressSignal signal = parseDuressSignal(body == null ? null : body.signal());
+        if (signal == null) {
+            return ResponseEntity.badRequest().build();
+        }
+        SessionDuressSignalOutcome outcome =
+                operatorService.recordDuressSignal(sessionId, identity.operatorSubject(), signal);
+        if (!outcome.accepted()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(new RejectedResponse("duress-signal-refused"));
+        }
+        return ResponseEntity.ok(new DuressSignalResponse(signal.name(), outcome.terminal()));
     }
 
     /** Submit an operation on the operator's own session; the broker is the sole authority on the verdict. */
@@ -451,12 +508,30 @@ public class RemoteBridgeOperatorController {
         return capabilities;
     }
 
+    private static DuressSignal parseDuressSignal(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            DuressSignal signal = DuressSignal.valueOf(raw.trim());
+            return signal == DuressSignal.AMBIGUOUS ? null : signal;
+        } catch (IllegalArgumentException unknownSignal) {
+            return null;
+        }
+    }
+
     // ---- wire DTOs (server-shaped; the operator subject is NEVER taken from a request body) ----
 
     public record OpenSessionRequestBody(String sessionId, String deviceId, String reason, List<String> capabilities) {
     }
 
     public record OpenSessionResponse(String sessionId, boolean consentPromptSent) {
+    }
+
+    public record SessionStatusResponse(String sessionId, String deviceId, String state, boolean terminal,
+                                        boolean consentActive, long consentExpiresAtEpochMillis,
+                                        long promptExpiresAtEpochMillis, String stepUpStrength,
+                                        long lastStepUpAtEpochMillis, long observedAtEpochMillis) {
     }
 
     public record ChallengeResponse(String challengeB64, String expectedOrigin, long issuedAtEpochMillis) {
@@ -466,6 +541,12 @@ public class RemoteBridgeOperatorController {
     }
 
     public record VerifyResponse(boolean verified, String achievedStrength) {
+    }
+
+    public record DuressSignalRequest(String signal) {
+    }
+
+    public record DuressSignalResponse(String signal, boolean terminal) {
     }
 
     public record OperationRequestBody(String operationId, String operation, String commandLine,

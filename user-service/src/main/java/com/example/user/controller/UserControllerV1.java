@@ -73,18 +73,22 @@ public class UserControllerV1 {
     private final AuthorizationContextService authorizationContextService;
     private final CurrentUserResolver currentUserResolver;
     private final MeterRegistry meterRegistry;
+    /** Keeps the cached Keycloak login names fresh for the grid (gitops#3291). */
+    private final com.example.user.keycloak.KeycloakUserFactsSync keycloakUserFactsSync;
     private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(UserControllerV1.class);
 
     public UserControllerV1(UserService userService,
                             UserAuditEventService userAuditEventService,
                             AuthorizationContextService authorizationContextService,
                             CurrentUserResolver currentUserResolver,
-                            MeterRegistry meterRegistry) {
+                            MeterRegistry meterRegistry,
+                            com.example.user.keycloak.KeycloakUserFactsSync keycloakUserFactsSync) {
         this.userService = userService;
         this.userAuditEventService = userAuditEventService;
         this.authorizationContextService = authorizationContextService;
         this.currentUserResolver = currentUserResolver;
         this.meterRegistry = meterRegistry;
+        this.keycloakUserFactsSync = keycloakUserFactsSync;
     }
 
     @GetMapping
@@ -111,6 +115,12 @@ public class UserControllerV1 {
         boolean hasSortParam = StringUtils.hasText(sort);
 
         requirePermissionWithCompanyScope(PermissionActions.USER_READ, companyId);
+
+        // Refresh the cached Keycloak login names before reading the page
+        // (gitops#3291). TTL-guarded and fail-open: at most one Keycloak round
+        // trip per window, and a Keycloak outage costs a stale column, not a
+        // broken grid.
+        keycloakUserFactsSync.refreshIfStale();
 
         Sort parsedSort = parseSort(sort);
         org.springframework.data.jpa.domain.Specification<User> extraSpec = buildAdvancedFilterSpecSafe(advancedFilter);
@@ -261,31 +271,64 @@ public class UserControllerV1 {
         }
     }
 
-    @GetMapping("/{id}")
-    public ResponseEntity<UserDetailDto> getUser(@PathVariable Long id) {
+    // /me routes handled explicitly BEFORE the numeric /{id} path — a client hitting
+    // /api/v1/users/me previously fell through into `getUser(@PathVariable Long id)`
+    // and produced 500 NumberFormatException("me") because Spring parsed the segment
+    // as the id. Same defect for stray callers like /api/v1/users/profile. Board #2555.
+    @GetMapping("/me")
+    public ResponseEntity<UserDetailDto> getCurrentUser() {
+        User currentUser = requireCurrentUser();
+        return ResponseEntity.ok(UserDtoMapper.toDetail(currentUser));
+    }
+
+    // Numeric-only path constraint on /{id}. Any non-numeric segment (e.g. "profile",
+    // typos, path traversals) now returns 404 from the framework instead of surfacing
+    // as 500. The constraint is on the mapping, not on business logic — legitimate
+    // numeric ids keep their existing behaviour, so this is safe on all callers.
+    @GetMapping("/{id:\\d+}")
+    public ResponseEntity<UserDetailDto> getUser(@RequestHeader(value = "X-Company-Id", required = false) Long companyId,
+                                                 @PathVariable Long id) {
         // Resolve the caller first — applies the 401/403 gate, including the
         // ACCOUNT_DISABLED activation gate, so a passive (enabled=false)
         // account cannot read user detail via this endpoint.
-        requireCurrentUser();
+        User currentUser = requireCurrentUser();
+        // gitops#3839: anyone may read their own record; anybody else's needs
+        // USER_READ — the same authority the admin grid requires. Without it
+        // any active account could enumerate every user's detail by id.
+        if (!id.equals(currentUser.getId())) {
+            requirePermissionWithCompanyScope(PermissionActions.USER_READ, companyId);
+        }
         User user = userService.findRequiredById(id);
         return ResponseEntity.ok(UserDtoMapper.toDetail(user));
     }
 
     @GetMapping("/by-email")
-    public ResponseEntity<UserDetailDto> getUserByEmail(@RequestParam("email") String email) {
+    public ResponseEntity<UserDetailDto> getUserByEmail(@RequestHeader(value = "X-Company-Id", required = false) Long companyId,
+                                                        @RequestParam("email") String email) {
         // Caller gate (incl. ACCOUNT_DISABLED) — a passive account cannot
         // read user detail via this endpoint either.
-        requireCurrentUser();
+        User currentUser = requireCurrentUser();
+        // gitops#3839: own record by e-mail is free; anybody else's needs USER_READ.
+        boolean ownRecord = currentUser.getEmail() != null && email != null
+                && currentUser.getEmail().trim().equalsIgnoreCase(email.trim());
+        if (!ownRecord) {
+            requirePermissionWithCompanyScope(PermissionActions.USER_READ, companyId);
+        }
         return userService.findByEmail(email)
                 .map(UserDtoMapper::toDetail)
                 .map(ResponseEntity::ok)
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    @PutMapping("/{id}/activation")
-    public ResponseEntity<UserMutationAckDto> updateActivation(@PathVariable Long id,
+    @PutMapping("/{id:\\d+}/activation")
+    public ResponseEntity<UserMutationAckDto> updateActivation(@RequestHeader(value = "X-Company-Id", required = false) Long companyId,
+                                                               @PathVariable Long id,
                                                                @Valid @RequestBody UserActivationRequestDto request) {
         User currentUser = requireCurrentUser();
+        // gitops#3839: (de)activating an account is a user-management mutation —
+        // USER_UPDATE with company scope, like updateUser. It used to need only an
+        // active session: any account could lock out any other, admins included.
+        requirePermissionWithCompanyScope(PermissionActions.USER_UPDATE, companyId);
         String auditId = userService.updateActivation(id, Boolean.TRUE.equals(request.getActive()), currentUser.getId());
         return ResponseEntity.ok(UserMutationAckDto.ok(prefixUserAuditId(auditId)));
     }
@@ -522,7 +565,7 @@ public class UserControllerV1 {
         return ResponseEntity.status(result.isConflict() ? HttpStatus.CONFLICT : HttpStatus.OK).body(response);
     }
 
-    @PutMapping("/{id}")
+    @PutMapping("/{id:\\d+}")
     public ResponseEntity<UserDetailDto> updateUser(@PathVariable Long id,
                                                     @RequestHeader(value = "X-Company-Id", required = false) Long companyId,
                                                     @Valid @RequestBody UpdateUserRequest request) {
@@ -542,7 +585,7 @@ public class UserControllerV1 {
      * Requires {@code user-delete} (MANAGE_USERS) within company scope and
      * refuses self-deletion ({@code 400 CANNOT_DELETE_SELF}).
      */
-    @DeleteMapping("/{id}")
+    @DeleteMapping("/{id:\\d+}")
     public ResponseEntity<UserMutationAckDto> deleteUser(@PathVariable Long id,
                                                          @RequestHeader(value = "X-Company-Id", required = false) Long companyId) {
         User currentUser = requireCurrentUser();
@@ -561,7 +604,7 @@ public class UserControllerV1 {
      * within company scope. {@code 409 USER_NOT_DELETED} when the target is
      * not a tombstone.
      */
-    @PostMapping("/{id}/restore")
+    @PostMapping("/{id:\\d+}/restore")
     public ResponseEntity<UserMutationAckDto> restoreUser(@PathVariable Long id,
                                                           @RequestHeader(value = "X-Company-Id", required = false) Long companyId) {
         User currentUser = requireCurrentUser();
@@ -759,7 +802,8 @@ public class UserControllerV1 {
             "enabled", FieldType.BOOLEAN,
             "createDate", FieldType.DATE_TIME,
             "lastLogin", FieldType.DATE_TIME,
-            "sessionTimeoutMinutes", FieldType.NUMBER
+            "sessionTimeoutMinutes", FieldType.NUMBER,
+            "kcUsername", FieldType.STRING
     );
 
     private Sort parseSort(String sort) {
@@ -783,8 +827,12 @@ public class UserControllerV1 {
         return Sort.by(orders);
     }
 
+    // Every column the users grid renders must appear here, or its sort is
+    // dropped in silence: rows still return, just in the default order.
+    // `sessionTimeoutMinutes` was missing for exactly that reason (gitops#3291).
     private static final java.util.Set<String> ALLOWED_SORT_FIELDS = java.util.Set.of(
-            "createDate", "lastLogin", "email", "name", "role", "enabled"
+            "createDate", "lastLogin", "email", "name", "role", "enabled",
+            "kcUsername", "sessionTimeoutMinutes"
     );
 
     private Object parseValue(com.fasterxml.jackson.databind.JsonNode val, FieldType type) {

@@ -23,6 +23,7 @@ import com.example.endpointadmin.repository.EndpointUninstallAuditRepository;
 import com.example.endpointadmin.repository.EndpointUninstallRequestRepository;
 import com.example.endpointadmin.security.AdminTenantContext;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -31,8 +32,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -136,6 +135,7 @@ public class EndpointUninstallService {
     private final EndpointHeartbeatRepository heartbeatRepository;
     private final EndpointAuditService auditService;
     private final Clock clock;
+    private final UninstallOwnerExceptionPolicy ownerExceptionPolicy;
 
     private final boolean featureEnabled;
     private final Duration heartbeatFreshnessTtl;
@@ -151,6 +151,7 @@ public class EndpointUninstallService {
             EndpointHeartbeatRepository heartbeatRepository,
             EndpointAuditService auditService,
             Clock clock,
+            Environment environment,
             @Value("${endpoint-admin.uninstall.enabled:false}") boolean featureEnabled,
             @Value("${endpoint-admin.uninstall.heartbeat-freshness-ttl:PT5M}")
                     Duration heartbeatFreshnessTtl,
@@ -165,6 +166,7 @@ public class EndpointUninstallService {
         this.heartbeatRepository = heartbeatRepository;
         this.auditService = auditService;
         this.clock = clock;
+        this.ownerExceptionPolicy = new UninstallOwnerExceptionPolicy(environment, clock);
         this.featureEnabled = featureEnabled;
         this.heartbeatFreshnessTtl = heartbeatFreshnessTtl == null
                 ? Duration.ofMinutes(5) : heartbeatFreshnessTtl;
@@ -371,7 +373,8 @@ public class EndpointUninstallService {
                     "Uninstall request is not in PENDING_APPROVAL state; current state="
                             + req.getState());
         }
-        if (Objects.equals(req.getCreatedBy(), subject)) {
+        UninstallOwnerExceptionPolicy.Grant ownerException = ownerExceptionPolicy.resolve(req, subject);
+        if (Objects.equals(req.getCreatedBy(), subject) && ownerException == null) {
             // Maker-checker violation — durable audit BEFORE throwing.
             auditService.record(
                     tenantId,
@@ -420,6 +423,9 @@ public class EndpointUninstallService {
         // {@code device.lastSeenAt} timestamp.
         Instant now = Instant.now(clock);
         assertHeartbeatFreshAndCapable(req, device, now, subject);
+        if (ownerException != null && !clock.instant().isBefore(ownerException.expiresAt())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "TEST owner exception expired.");
+        }
 
         // (6) Transition request state BEFORE building the dispatch payload
         // so {@code approvedBy} is non-null in the payload Codex iter-1
@@ -435,6 +441,18 @@ public class EndpointUninstallService {
         // identical to the install path (Codex iter-1 must-fix #5).
         Map<String, Object> payload = buildUninstallPayload(catalogItem, req,
                 trimToNull(body == null ? null : body.reason()));
+        if (ownerException != null) {
+            payload.put("approvalMode", "TEST_OWNER_EXCEPTION");
+            payload.put("ownerDecisionRef", ownerException.decisionRef());
+            auditService.record(tenantId, device, null,
+                    "ENDPOINT_UNINSTALL_TEST_OWNER_EXCEPTION_USED", ACTION_APPROVE,
+                    subject, req.getIdempotencyKey(),
+                    Map.of("requestId", req.getId().toString(),
+                            "catalogItemId", req.getCatalogItemId().toString(),
+                            "decisionRef", ownerException.decisionRef(),
+                            "expiresAt", ownerException.expiresAt().toString(),
+                            "approvalMode", "TEST_OWNER_EXCEPTION"), null, null);
+        }
 
         // (8) Create the UNINSTALL_SOFTWARE command — the agent will claim it
         // via the existing endpoint_commands queue + lifecycle. Approval gate
@@ -452,7 +470,7 @@ public class EndpointUninstallService {
         command.setAttemptCount(0);
         command.setMaxAttempts(3);
         command.setVisibleAfterAt(now);
-        command.setExpiresAt(null);
+        command.setExpiresAt(ownerException == null ? null : ownerException.expiresAt());
         command.setIssuedBySubject(subject);
         command.setIssuedAt(now);
         EndpointCommand savedCommand = commandRepository.saveAndFlush(command);
@@ -494,7 +512,9 @@ public class EndpointUninstallService {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND,
                     "Uninstall request not found for this device.");
         }
-        return AdminUninstallRequestResponse.from(req);
+        UninstallOwnerExceptionPolicy.Grant grant = ownerExceptionPolicy.resolve(req, resolveSubject(context));
+        return AdminUninstallRequestResponse.from(req, grant == null ? null
+                : new AdminUninstallRequestResponse.OwnerException(grant.decisionRef(), grant.expiresAt()));
     }
 
     @Transactional(readOnly = true)
@@ -511,7 +531,11 @@ public class EndpointUninstallService {
         Pageable pageable = PageRequest.of(Math.max(0, page), Math.min(Math.max(size, 1), 200));
         return requestRepository
                 .findByTenantIdAndDeviceIdOrderByCreatedAtDesc(tenantId, deviceId, pageable)
-                .map(AdminUninstallRequestResponse::from)
+                .map(req -> {
+                    UninstallOwnerExceptionPolicy.Grant grant = ownerExceptionPolicy.resolve(req, resolveSubject(context));
+                    return AdminUninstallRequestResponse.from(req, grant == null ? null
+                            : new AdminUninstallRequestResponse.OwnerException(grant.decisionRef(), grant.expiresAt()));
+                })
                 .getContent();
     }
 
@@ -698,32 +722,13 @@ public class EndpointUninstallService {
 
     private String resolveIdempotencyKey(UUID deviceId, UUID catalogUuid, String requestedKey) {
         // Canonical key shape: `admin-uninstall:{deviceId(36)}:{catalogUuid(36)}:{body}`.
-        // Fixed prefix = 90 chars; body MUST fit 38 chars so the canonical
-        // string stays ≤ 128 (endpoint_uninstall_requests.idempotency_key
-        // VARCHAR(128)). DTO @Size(max=40) covers normal callers; the >38
-        // fall-through here covers programmatic callers (parity with the
-        // install path's SHA-256-prefix-hash).
-        String key = trimToNull(requestedKey);
-        if (key == null) {
-            key = UUID.randomUUID().toString();
-        } else if (key.length() > 38) {
-            key = sha256Prefix(key);
-        }
-        return "admin-uninstall:" + deviceId + ":" + catalogUuid + ":" + key;
-    }
-
-    private static String sha256Prefix(String value) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder(16);
-            for (int i = 0; i < 8; i++) {
-                sb.append(String.format("%02x", bytes[i]));
-            }
-            return sb.toString();
-        } catch (NoSuchAlgorithmException ex) {
-            return Integer.toHexString(value.hashCode());
-        }
+        // DTO @Size(max=40) covers normal callers; the > 38 fall-through covers
+        // programmatic callers (parity with the install path). The VARCHAR(128)
+        // bound itself is enforced by CommandIdempotencyKeys — the arithmetic
+        // used to live only in this comment, which is how the agent-update path
+        // shipped one character over (platform-backend#921).
+        return CommandIdempotencyKeys.build(
+                "admin-uninstall:" + deviceId + ":" + catalogUuid + ":", requestedKey, 38);
     }
 
     private static String trimToNull(String value) {

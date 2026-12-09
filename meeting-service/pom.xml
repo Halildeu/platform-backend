@@ -18,6 +18,9 @@
     <description>Meeting intelligence administration microservice (meeting + session + action + decision CRUD)</description>
 
     <properties>
+        <!-- Docker Engine 29 (GitHub ubuntu-latest) rejects API < 1.40; Testcontainers
+             < 1.21.4 negotiates 1.32 -> "Could not find a valid Docker environment". -->
+        <testcontainers.version>1.21.4</testcontainers.version>
         <java.version>21</java.version>
         <spring-cloud.version>2025.0.1</spring-cloud.version>
         <flyway.version>11.7.2</flyway.version>
@@ -40,6 +43,16 @@
             <artifactId>common-export</artifactId>
             <version>1.0.0</version>
         </dependency>
+        <!-- common-meeting-events (#802): the shared meeting-event contract —
+             versioned envelope, public event types, deterministic event-key
+             factory, v1 serializer/validator and the outbox conformance kit.
+             The outbox ENTITY, its migration and the poller stay local to this
+             service by design; only the contract is shared. -->
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>common-meeting-events</artifactId>
+            <version>1.0.0</version>
+        </dependency>
         <!-- endpoint-admin live-only catch mirror: pin commons-compress 1.25.0
              so the POI-compatible version always wins the nearest-wins race
              (else every .xlsx export 500s with NoSuchMethodError). -->
@@ -59,6 +72,10 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -128,19 +145,19 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers</artifactId>
-            <version>1.20.4</version>
+            <version>1.21.4</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>junit-jupiter</artifactId>
-            <version>1.20.4</version>
+            <version>1.21.4</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>postgresql</artifactId>
-            <version>1.20.4</version>
+            <version>1.21.4</version>
             <scope>test</scope>
         </dependency>
     </dependencies>

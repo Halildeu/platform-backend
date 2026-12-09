@@ -4,6 +4,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -16,6 +17,7 @@ import com.example.meeting.security.AdminTenantContext;
 import com.example.meeting.security.MeetingAuthz;
 import com.example.meeting.security.TenantContextResolver;
 import com.example.meeting.service.MeetingIntelligenceService;
+import com.example.meeting.service.MeetingIntelligenceResultService;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -44,6 +46,9 @@ class MeetingIntelligenceAuthorizationSecurityTest {
 
     @MockitoBean
     private MeetingIntelligenceService meetingIntelligenceService;
+
+    @MockitoBean
+    private MeetingIntelligenceResultService meetingIntelligenceResultService;
 
     @MockitoBean
     private TenantContextResolver tenantContextResolver;
@@ -88,12 +93,63 @@ class MeetingIntelligenceAuthorizationSecurityTest {
                 .andExpect(jsonPath("$.summary").value("Ozet"));
     }
 
+    @Test
+    void nonAdminUserTokenCannotReadCanonicalResult() throws Exception {
+        mockMvc.perform(get("/api/v1/admin/meetings/{meetingId}/intelligence/result", MEETING_ID)
+                        .with(nonAdminUserJwt(SUBJECT)))
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(meetingIntelligenceResultService, authzService);
+    }
+
+    @Test
+    void adminScopeTokenCanReadWhenViewerGateAllows() throws Exception {
+        when(authzService.check(SUBJECT, MeetingAuthz.VIEWER, "module", MeetingAuthz.MODULE))
+                .thenReturn(true);
+
+        mockMvc.perform(get("/api/v1/admin/meetings/{meetingId}/intelligence/result", MEETING_ID)
+                        .with(adminScopeJwt(SUBJECT)))
+                .andExpect(status().isOk());
+    }
+
     private static RequestPostProcessor nonAdminUserJwt(String subject) {
         return jwt().jwt(j -> j.subject(subject))
                 .authorities(
                         new SimpleGrantedAuthority("SCOPE_openid"),
                         new SimpleGrantedAuthority("SCOPE_email"),
                         new SimpleGrantedAuthority("SCOPE_profile"));
+    }
+
+    @Test
+    void sessionSelectorDoesNotBypassAuthenticationOrMeetingScope() throws Exception {
+        mockMvc.perform(get("/api/v1/admin/meetings/{meetingId}/intelligence/result", MEETING_ID)
+                        .param("sessionId", "SES-1"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/admin/meetings/{meetingId}/intelligence/result", MEETING_ID)
+                        .param("sessionId", "SES-1").with(nonAdminUserJwt(SUBJECT)))
+                .andExpect(status().isForbidden());
+        verifyNoInteractions(meetingIntelligenceResultService, authzService);
+    }
+
+    @Test
+    void sessionSelectorRequiresViewerGate() throws Exception {
+        when(authzService.check(SUBJECT, MeetingAuthz.VIEWER, "module", MeetingAuthz.MODULE))
+                .thenReturn(false);
+        mockMvc.perform(get("/api/v1/admin/meetings/{meetingId}/intelligence/result", MEETING_ID)
+                        .param("sessionId", "SES-1").with(adminScopeJwt(SUBJECT)))
+                .andExpect(status().isForbidden());
+        verifyNoInteractions(meetingIntelligenceResultService);
+    }
+
+    @Test
+    void sessionSelectorUsesExistingAuthorizedViewerPath() throws Exception {
+        when(authzService.check(SUBJECT, MeetingAuthz.VIEWER, "module", MeetingAuthz.MODULE))
+                .thenReturn(true);
+        mockMvc.perform(get("/api/v1/admin/meetings/{meetingId}/intelligence/result", MEETING_ID)
+                        .param("sessionId", "SES-1").with(adminScopeJwt(SUBJECT)))
+                .andExpect(status().isOk());
+        org.mockito.Mockito.verify(meetingIntelligenceResultService).getForSession(any(),
+                org.mockito.ArgumentMatchers.eq(MEETING_ID), org.mockito.ArgumentMatchers.eq("SES-1"));
     }
 
     private static RequestPostProcessor adminScopeJwt(String subject) {
