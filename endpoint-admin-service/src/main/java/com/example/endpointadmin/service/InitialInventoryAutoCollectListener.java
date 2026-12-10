@@ -101,6 +101,13 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
         if (tenantId == null || deviceId == null || checkedRecently(deviceId) || !queuedDevices.add(deviceId)) {
             return;
         }
+        // Re-check after claiming the slot: a worker remembers a finished check
+        // before it releases the device, so a heartbeat that read the map just
+        // before that and claimed the slot just after it must not check again.
+        if (checkedRecently(deviceId)) {
+            queuedDevices.remove(deviceId);
+            return;
+        }
         try {
             worker.execute(() -> run(tenantId, deviceId));
         } catch (RejectedExecutionException full) {

@@ -289,6 +289,47 @@ class InitialInventoryAutoCollectListenerTest {
     }
 
     @Test
+    void underConcurrentHeartbeatsADeviceIsNeverCheckedTwiceWithinTheInterval() throws InterruptedException {
+        listener.destroy();
+        Duration interval = Duration.ofMillis(200);
+        listener = new InitialInventoryAutoCollectListener(service,
+                InitialInventoryAutoCollectListener.newWorker(2, 2_000), interval);
+        java.util.Map<UUID, Long> lastStart = new ConcurrentHashMap<>();
+        java.util.concurrent.atomic.AtomicLong minGap = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
+        when(service.enqueueIfNeeded(eq(TENANT), any())).thenAnswer(inv -> {
+            long now = System.nanoTime();
+            Long prev = lastStart.put(inv.getArgument(1), now);
+            if (prev != null) {
+                minGap.accumulateAndGet(now - prev, Math::min);
+            }
+            return Optional.empty();
+        });
+        List<UUID> devices = new java.util.ArrayList<>();
+        for (int i = 0; i < 2_000; i++) {
+            devices.add(UUID.randomUUID());
+        }
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.ExecutorService senders = java.util.concurrent.Executors.newFixedThreadPool(8);
+        for (int t = 0; t < 8; t++) {
+            senders.submit(() -> {
+                java.util.concurrent.ThreadLocalRandom r = java.util.concurrent.ThreadLocalRandom.current();
+                while (!stop.get()) {
+                    listener.onHeartbeatRecorded(heartbeat(devices.get(r.nextInt(devices.size()))));
+                }
+            });
+        }
+        Thread.sleep(3_000);
+        stop.set(true);
+        senders.shutdown();
+        assertThat(senders.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(listener.awaitIdle(IDLE)).isTrue();
+
+        assertThat(listener.sweeps()).as("sweeps ran during the load").isPositive();
+        assertThat(minGap.get()).as("no re-check of a device before a full interval, sweeps included")
+                .isGreaterThanOrEqualTo(interval.toNanos());
+    }
+
+    @Test
     void aFailureIsLoggedWithoutTheExceptionMessage() throws InterruptedException {
         String rowValue = "secret-row-value-hostname-PC-0042";
         when(service.enqueueIfNeeded(TENANT, DEVICE))
