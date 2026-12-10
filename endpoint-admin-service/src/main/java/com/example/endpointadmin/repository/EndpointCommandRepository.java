@@ -28,7 +28,11 @@ public interface EndpointCommandRepository extends JpaRepository<EndpointCommand
 
     List<EndpointCommand> findByTenantIdAndDevice_IdOrderByIssuedAtDesc(UUID tenantId, UUID deviceId);
 
-    /** platform-backend#1206 — every command of one type for a device, newest first. */
+    /**
+     * platform-backend#1206 — every command of one type for a device, newest first,
+     * row-locked like the claim and result paths (Cross-AI review F1).
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
     List<EndpointCommand> findByDevice_IdAndCommandTypeOrderByIssuedAtDesc(UUID deviceId,
                                                                         CommandType commandType);
 

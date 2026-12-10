@@ -7,6 +7,7 @@ import com.example.endpointadmin.model.DeviceStatus;
 import com.example.endpointadmin.model.EndpointCommand;
 import com.example.endpointadmin.model.EndpointDevice;
 import com.example.endpointadmin.repository.EndpointCommandRepository;
+import com.example.endpointadmin.repository.EndpointCommandResultRepository;
 import com.example.endpointadmin.repository.EndpointDeviceRepository;
 import com.example.endpointadmin.repository.EndpointSoftwareInventorySnapshotRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -54,6 +55,7 @@ class InitialInventoryAutoCollectServiceTest {
     @Mock private EndpointSoftwareInventorySnapshotRepository snapshotRepository;
     @Mock private EndpointDeviceRepository deviceRepository;
     @Mock private EndpointCommandRepository commandRepository;
+    @Mock private EndpointCommandResultRepository resultRepository;
     @Mock private EndpointAuditService auditService;
 
     private InitialInventoryAutoCollectService service;
@@ -70,7 +72,7 @@ class InitialInventoryAutoCollectServiceTest {
 
     private InitialInventoryAutoCollectService service(boolean enabled) {
         return new InitialInventoryAutoCollectService(snapshotRepository, deviceRepository, commandRepository,
-                auditService, Clock.fixed(NOW, ZoneOffset.UTC), enabled,
+                resultRepository, auditService, Clock.fixed(NOW, ZoneOffset.UTC), enabled,
                 Duration.ofMinutes(15), Duration.ofHours(24));
     }
 
@@ -96,6 +98,9 @@ class InitialInventoryAutoCollectServiceTest {
         command.setIssuedAt(issuedAt);
         command.setIssuedBySubject("admin@example.com");
         command.setCompletedAt(completedAt);
+        // The server's own write time of the settled row (Cross-AI review F3: the
+        // backoff runs on server time, not on the agent-reported completedAt).
+        ReflectionTestUtils.setField(command, "updatedAt", completedAt);
         return command;
     }
 
@@ -238,8 +243,10 @@ class InitialInventoryAutoCollectServiceTest {
     @Test
     void theFlagTurnsTheWholeFeatureOff() {
         assertThat(service(false).enqueueIfNeeded(TENANT, DEVICE_ID)).isEmpty();
+        assertThat(service(false).isEnabled()).isFalse();
 
-        verifyNoInteractions(snapshotRepository, deviceRepository, commandRepository, auditService);
+        verifyNoInteractions(snapshotRepository, deviceRepository, commandRepository, resultRepository,
+                auditService);
     }
 
     @Test

@@ -43,7 +43,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * a duplicate.
  */
 @Testcontainers
-@DataJpaTest
+// Each test re-evaluates the same device on purpose, so the listener's per-device
+// recheck interval (fairness under load) is switched off here.
+@DataJpaTest(properties = "endpoint-admin.commands.auto-initial-inventory.recheck-interval=PT0S")
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @Import({
         TimeConfig.class,
@@ -81,6 +83,7 @@ class InitialInventoryAutoCollectPostgresIntegrationTest {
 
     @Autowired private EndpointHeartbeatService heartbeatService;
     @Autowired private InitialInventoryAutoCollectService autoCollectService;
+    @Autowired private InitialInventoryAutoCollectListener autoCollectListener;
     @Autowired private JdbcTemplate jdbc;
 
     @Test
@@ -190,6 +193,65 @@ class InitialInventoryAutoCollectPostgresIntegrationTest {
         assertThat(collects(deviceId)).hasSize(1);
     }
 
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void anExhaustedDeliveryNoLongerBlocks_andIsExpiredWithOneAuditRow() {
+        // Cross-AI review F1 (PostgreSQL twin): lease gone, 3/3 attempts used.
+        UUID deviceId = seedDevice();
+        heartbeat(deviceId, COLLECT_CAPABLE);
+        UUID first = (UUID) collects(deviceId).get(0).get("id");
+        Timestamp leaseEnd = Timestamp.from(Instant.now().minus(Duration.ofHours(1)));
+        jdbc.update("UPDATE endpoint_commands SET status = 'DELIVERED', attempt_count = 3, max_attempts = 3, "
+                + "locked_by = 'claim-x', locked_until = ?, updated_at = ? WHERE id = ?", leaseEnd, leaseEnd, first);
+
+        heartbeat(deviceId, COLLECT_CAPABLE);
+        heartbeat(deviceId, COLLECT_CAPABLE);
+
+        List<Map<String, Object>> collects = collects(deviceId);
+        assertThat(collects).hasSize(2);
+        assertThat(collects.get(0).get("status")).isEqualTo("EXPIRED");
+        assertThat(collects.get(1).get("status")).isEqualTo("QUEUED");
+        assertThat(jdbc.queryForObject("SELECT locked_by FROM endpoint_commands WHERE id = ?", String.class, first))
+                .isNull();
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM endpoint_audit_events WHERE command_id = ? "
+                        + "AND action = 'AUTO_INITIAL_INVENTORY_EXPIRED'", Integer.class, first)).isEqualTo(1);
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void aLiveLeaseOnTheLastAttemptStillBlocks() {
+        UUID deviceId = seedDevice();
+        heartbeat(deviceId, COLLECT_CAPABLE);
+        UUID first = (UUID) collects(deviceId).get(0).get("id");
+        jdbc.update("UPDATE endpoint_commands SET status = 'DELIVERED', attempt_count = 3, max_attempts = 3, "
+                + "locked_by = 'claim-x', locked_until = ? WHERE id = ?",
+                Timestamp.from(Instant.now().plus(Duration.ofMinutes(4))), first);
+
+        heartbeat(deviceId, COLLECT_CAPABLE);
+
+        List<Map<String, Object>> collects = collects(deviceId);
+        assertThat(collects).hasSize(1);
+        assertThat(collects.get(0).get("status")).isEqualTo("DELIVERED");
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void theAgentClockDoesNotMoveTheRetry() {
+        // Cross-AI review F3 (PostgreSQL twin): the agent says it finished 2 days ago,
+        // the server stored the failure 1 minute ago -> still inside the backoff.
+        UUID deviceId = seedDevice();
+        heartbeat(deviceId, COLLECT_CAPABLE);
+        UUID first = (UUID) collects(deviceId).get(0).get("id");
+        jdbc.update("UPDATE endpoint_commands SET status = 'FAILED', completed_at = ?, updated_at = ? WHERE id = ?",
+                Timestamp.from(Instant.now().minus(Duration.ofDays(2))),
+                Timestamp.from(Instant.now().minus(Duration.ofMinutes(1))), first);
+
+        heartbeat(deviceId, COLLECT_CAPABLE);
+
+        assertThat(collects(deviceId)).hasSize(1);
+    }
+
     private void heartbeat(UUID deviceId, List<String> capabilities) {
         heartbeatService.recordHeartbeat(
                 new DeviceCredentialResult(deviceId.toString(), UUID.randomUUID().toString(), Instant.now()),
@@ -198,6 +260,13 @@ class InitialInventoryAutoCollectPostgresIntegrationTest {
                         Map.of(), List.of(), Map.of()),
                 "10.0.0.5",
                 "hmac");
+        // The listener queues off the heartbeat thread (Cross-AI review F2).
+        try {
+            assertThat(autoCollectListener.awaitIdle(Duration.ofSeconds(30))).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
     }
 
     private List<Map<String, Object>> collects(UUID deviceId) {
