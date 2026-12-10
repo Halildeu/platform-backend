@@ -58,12 +58,13 @@ import java.util.concurrent.atomic.AtomicLong;
 public class InitialInventoryAutoCollectListener implements DisposableBean {
 
     private static final Logger log = LoggerFactory.getLogger(InitialInventoryAutoCollectListener.class);
-    private static final int MAX_REMEMBERED_DEVICES = 10_000;
 
     private final InitialInventoryAutoCollectService service;
     private final ThreadPoolExecutor worker;
     private final Set<UUID> queuedDevices = ConcurrentHashMap.newKeySet();
     private final Map<UUID, Long> lastCheckedNanos = new ConcurrentHashMap<>();
+    private final AtomicLong lastPruneNanos = new AtomicLong(System.nanoTime());
+    private final AtomicLong sweeps = new AtomicLong();
     private final long recheckIntervalNanos;
     private final AtomicLong droppedTriggers = new AtomicLong();
     private final AtomicLong failedRuns = new AtomicLong();
@@ -141,10 +142,27 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
             return;
         }
         long now = System.nanoTime();
-        if (lastCheckedNanos.size() >= MAX_REMEMBERED_DEVICES) {
-            lastCheckedNanos.values().removeIf(at -> now - at >= recheckIntervalNanos);
-        }
         lastCheckedNanos.put(deviceId, now);
+        // Entries only matter for one interval. Sweep at most once per interval
+        // (one caller wins the CAS), so the map holds roughly the devices checked
+        // in the last two intervals and the sweep costs O(n) per interval, not per
+        // heartbeat. A device that stays silent longer than that is forgotten and
+        // is checked on its very next heartbeat.
+        long lastPrune = lastPruneNanos.get();
+        if (now - lastPrune >= recheckIntervalNanos && lastPruneNanos.compareAndSet(lastPrune, now)) {
+            lastCheckedNanos.values().removeIf(at -> now - at >= recheckIntervalNanos);
+            sweeps.incrementAndGet();
+        }
+    }
+
+    /** How often the remembered devices were swept (at most once per recheck interval). */
+    long sweeps() {
+        return sweeps.get();
+    }
+
+    /** Devices currently remembered by the recheck interval (bounded by the devices of ~2 intervals). */
+    int rememberedDevices() {
+        return lastCheckedNanos.size();
     }
 
     /** Triggers dropped because the worker queue was full or stopping. */

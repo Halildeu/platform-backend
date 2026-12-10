@@ -243,6 +243,52 @@ class InitialInventoryAutoCollectListenerTest {
     }
 
     @Test
+    void rememberedDevicesAreForgottenAfterTheIntervalSoASilentDeviceIsCheckedOnItsNextHeartbeat()
+            throws InterruptedException {
+        listener.destroy();
+        Duration interval = Duration.ofSeconds(1);
+        listener = new InitialInventoryAutoCollectListener(service,
+                InitialInventoryAutoCollectListener.newWorker(2, 500), interval);
+        when(service.enqueueIfNeeded(eq(TENANT), any())).thenReturn(Optional.empty());
+        UUID silent = UUID.randomUUID();
+        for (int i = 0; i < 50; i++) {
+            listener.onHeartbeatRecorded(heartbeat(i == 0 ? silent : UUID.randomUUID()));
+        }
+        assertThat(listener.awaitIdle(IDLE)).isTrue();
+        assertThat(listener.rememberedDevices()).isEqualTo(50);
+
+        Thread.sleep(interval.toMillis() * 2 + 50); // the 50 devices go silent for two intervals
+        listener.onHeartbeatRecorded(heartbeat(DEVICE)); // any check sweeps the stale entries
+        assertThat(listener.awaitIdle(IDLE)).isTrue();
+        assertThat(listener.rememberedDevices()).as("only the device checked just now").isEqualTo(1);
+        assertThat(listener.sweeps()).isEqualTo(1);
+
+        listener.onHeartbeatRecorded(heartbeat(silent)); // back after a long silence: checked at once
+        assertThat(listener.awaitIdle(IDLE)).isTrue();
+        verify(service, times(2)).enqueueIfNeeded(TENANT, silent);
+    }
+
+    @Test
+    void rememberingADeviceDoesNotSweepTheWholeMapOnEveryHeartbeat() throws InterruptedException {
+        listener.destroy();
+        listener = new InitialInventoryAutoCollectListener(service,
+                InitialInventoryAutoCollectListener.newWorker(4, 50_000), Duration.ofHours(1));
+        when(service.enqueueIfNeeded(eq(TENANT), any())).thenReturn(Optional.empty());
+        int devices = 20_000;
+        long started = System.nanoTime();
+        for (int i = 0; i < devices; i++) {
+            listener.onHeartbeatRecorded(heartbeat(UUID.randomUUID()));
+        }
+        assertThat(listener.awaitIdle(Duration.ofSeconds(60))).isTrue();
+        long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+
+        assertThat(listener.rememberedDevices()).isEqualTo(devices);
+        assertThat(listener.sweeps()).as("no sweep inside one interval, however many devices").isZero();
+        System.out.printf("F2-recheck: devices=%d remembered=%d sweeps=%d took_ms=%d%n",
+                devices, listener.rememberedDevices(), listener.sweeps(), tookMs);
+    }
+
+    @Test
     void aFailureIsLoggedWithoutTheExceptionMessage() throws InterruptedException {
         String rowValue = "secret-row-value-hostname-PC-0042";
         when(service.enqueueIfNeeded(TENANT, DEVICE))
