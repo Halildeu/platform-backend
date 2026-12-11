@@ -122,8 +122,10 @@ final class JdbcInitialInventorySweepStore
         this.windowTimeout = windowTimeout;
     }
 
+    /** Readiness probe, bounded like every other call (statement + transaction timeout). */
     boolean rowExists() {
-        Integer n = jdbc.queryForObject(rowExistsSql, Integer.class, NAME);
+        Integer n = inTransaction(shortStatementTimeout, true,
+                () -> jdbc.queryForObject(rowExistsSql, Integer.class, NAME));
         return n != null && n == 1;
     }
 

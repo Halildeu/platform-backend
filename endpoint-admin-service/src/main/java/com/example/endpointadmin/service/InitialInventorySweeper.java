@@ -6,18 +6,21 @@ import com.example.endpointadmin.repository.EndpointHeartbeatRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * Progress guarantee for the automatic first inventory (platform-backend#1206,
@@ -31,6 +34,10 @@ import java.util.concurrent.TimeUnit;
  * is off it is never scheduled and touches no database at all. A round is
  * {@link InitialInventorySweepRound}: lease claim, one raw window, bounded attempts,
  * fenced finish. At most one pooled connection is in use per JVM at any time.
+ *
+ * <p>Start-up never depends on the database: readiness of the V84 checkpoint is
+ * checked on the sweeper thread with a bounded back-off for transient errors and an
+ * ERROR-logged, slowly re-checked state for permanent configuration problems.
  */
 @Component
 @ConditionalOnPrimaryEndpointPlane
@@ -38,13 +45,29 @@ public class InitialInventorySweeper implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(InitialInventorySweeper.class);
 
+    /** Upper bound of the back-off after a transient database error at start-up. */
+    static final Duration MAX_TRANSIENT_BACKOFF = Duration.ofMinutes(5);
+    /** How often a permanent configuration problem is re-checked (and logged at ERROR). */
+    static final Duration MISCONFIGURED_RECHECK = Duration.ofMinutes(10);
+    /** Commit, scheduling and short-pause slack inside one lease (ADR rev 5). */
+    static final Duration LEASE_SLACK = Duration.ofSeconds(5);
+
+    /** Readiness of the persistent checkpoint (Codex 5th review N1). */
+    enum State { OFF, STARTING, READY, WAITING_TRANSIENT, MISCONFIGURED }
+
     private final boolean active;
     private final Duration tick;
     private final InitialInventorySweepRound round;
     private final JdbcInitialInventorySweepStore store;
     private final String leaseProblem;
+    private final LongSupplier nanoTime;
+    private final Object lifecycle = new Object();
     private volatile ScheduledExecutorService executor;
+    private volatile State state = State.OFF;
+    private volatile long nextProbeAt;
+    private volatile long transientDelayNanos;
 
+    @Autowired
     public InitialInventorySweeper(
             InitialInventoryAutoCollectService service,
             EndpointDeviceRepository deviceRepository,
@@ -68,21 +91,31 @@ public class InitialInventorySweeper implements SmartLifecycle {
             @Value("${endpoint-admin.device-staleness.stale-ttl:PT5M}") Duration freshness,
             @Value("${spring.jpa.properties.hibernate.default_schema:endpoint_admin_service}") String schema,
             @Value("${spring.datasource.hikari.connection-timeout:30000}") long connectionTimeoutMillis) {
+        this(service, deviceRepository, heartbeatRepository, transactionManager, jdbc, mapper, clock, sweeperEnabled,
+                tick, period, window, maxAttempts, budget, lease, evalTimeout, lockTimeout, windowTimeout,
+                shortTimeout, clockSkew, freshness, schema, connectionTimeoutMillis, System::nanoTime);
+    }
+
+    InitialInventorySweeper(InitialInventoryAutoCollectService service, EndpointDeviceRepository deviceRepository,
+                            EndpointHeartbeatRepository heartbeatRepository,
+                            PlatformTransactionManager transactionManager, JdbcTemplate jdbc, ObjectMapper mapper,
+                            Clock clock, boolean sweeperEnabled, Duration tick, Duration period, int window,
+                            int maxAttempts, Duration budget, Duration lease, Duration evalTimeout,
+                            Duration lockTimeout, Duration windowTimeout, Duration shortTimeout, Duration clockSkew,
+                            Duration freshness, String schema, long connectionTimeoutMillis, LongSupplier nanoTime) {
         this.active = service.isEnabled() && sweeperEnabled;
         this.tick = tick;
+        this.nanoTime = nanoTime;
         this.store = new JdbcInitialInventorySweepStore(jdbc, transactionManager, mapper, shortTimeout,
                 windowTimeout, schema);
         InitialInventorySweepEvaluator evaluator = new InitialInventorySweepEvaluator(service, deviceRepository,
                 heartbeatRepository, transactionManager, jdbc, clock, evalTimeout, lockTimeout, freshness, clockSkew);
         this.leaseProblem = leaseContractViolation(lease, Duration.ofMillis(Math.max(0, connectionTimeoutMillis)),
                 windowTimeout, evalTimeout, shortTimeout);
-        this.round = new InitialInventorySweepRound(store, store, evaluator, clock, System::nanoTime,
+        this.round = new InitialInventorySweepRound(store, store, evaluator, clock, nanoTime,
                 UUID::randomUUID, new InitialInventorySweepRound.Settings(Math.max(1, window),
                         Math.max(1, maxAttempts), budget, lease, period, freshness, clockSkew));
     }
-
-    /** Commit, scheduling and short-pause slack inside one lease (ADR rev 5). */
-    static final Duration LEASE_SLACK = Duration.ofSeconds(5);
 
     /**
      * Lease contract (Codex 5th review N2). Every short call may wait for its own pooled
@@ -112,16 +145,105 @@ public class InitialInventorySweeper implements SmartLifecycle {
         return round.run();
     }
 
-    private void tickSafely() {
+    State state() {
+        return state;
+    }
+
+    /** Scheduled body. Never throws: a failed tick is retried by the next one. */
+    void tickSafely() {
         try {
+            if (state != State.READY && !probeIfDue()) {
+                return;
+            }
             InitialInventorySweepRound.Outcome outcome = round.run();
             if (outcome.attempts() > 0 || outcome.kind() != InitialInventorySweepRound.Kind.SKIPPED) {
                 log.debug("Initial-inventory sweep: {} attempts={} failures={}",
                         outcome.kind(), outcome.attempts(), outcome.failures());
             }
         } catch (RuntimeException ex) {
-            log.warn("Initial-inventory sweep round failed ({}); next tick retries", ex.getClass().getSimpleName());
+            if (isPermanent(ex)) {
+                misconfigured("checkpoint not accessible (" + describe(ex) + ")");
+            } else {
+                log.warn("Initial-inventory sweep round failed ({}); next tick retries", ex.getClass().getSimpleName());
+            }
         }
+    }
+
+    /**
+     * Codex 5th review N1: the readiness check runs on the sweeper's own thread, on a
+     * bounded schedule, so a transient database error at start-up delays the sweeper
+     * instead of switching it off for the life of the process.
+     *
+     * @return {@code true} when the checkpoint is ready and a round may run now
+     */
+    private boolean probeIfDue() {
+        if (nanoTime.getAsLong() - nextProbeAt < 0) {
+            return false;
+        }
+        if (leaseProblem != null) {
+            misconfigured(leaseProblem);
+            return false;
+        }
+        boolean present;
+        try {
+            present = store.rowExists();
+        } catch (RuntimeException ex) {
+            if (isPermanent(ex)) {
+                misconfigured("checkpoint table not accessible (" + describe(ex) + "); is V84 applied?");
+            } else {
+                long delay = transientDelayNanos == 0 ? Math.max(1, tick.toNanos())
+                        : Math.min(transientDelayNanos * 2, MAX_TRANSIENT_BACKOFF.toNanos());
+                transientDelayNanos = delay;
+                nextProbeAt = nanoTime.getAsLong() + delay;
+                state = State.WAITING_TRANSIENT;
+                log.warn("Initial-inventory sweeper waiting for the database ({}); retry in {} ms",
+                        ex.getClass().getSimpleName(), TimeUnit.NANOSECONDS.toMillis(delay));
+            }
+            return false;
+        }
+        if (!present) {
+            misconfigured("checkpoint row '" + JdbcInitialInventorySweepStore.NAME + "' missing; is V84 applied?");
+            return false;
+        }
+        if (state != State.READY) {
+            log.info("Initial-inventory sweeper ready");
+        }
+        state = State.READY;
+        transientDelayNanos = 0;
+        return true;
+    }
+
+    private void misconfigured(String reason) {
+        state = State.MISCONFIGURED;
+        transientDelayNanos = 0;
+        nextProbeAt = nanoTime.getAsLong() + MISCONFIGURED_RECHECK.toNanos();
+        log.error("Initial-inventory sweeper NOT running: {} (re-checked every {})", reason, MISCONFIGURED_RECHECK);
+    }
+
+    /** SQLSTATE class 42 (syntax / undefined object / privilege) or 3F (invalid schema). */
+    static boolean isPermanent(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof SQLException sql && sql.getSQLState() != null
+                    && (sql.getSQLState().startsWith("42") || sql.getSQLState().startsWith("3F"))) {
+                return true;
+            }
+            if (t.getCause() == t) {
+                break;
+            }
+        }
+        return false;
+    }
+
+    private static String describe(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof SQLException sql && sql.getSQLState() != null) {
+                return "SQLSTATE " + sql.getSQLState();
+            }
+            if (t.getCause() == t) {
+                break;
+            }
+        }
+        return ex.getClass().getSimpleName();
     }
 
     @Override
@@ -130,36 +252,35 @@ public class InitialInventorySweeper implements SmartLifecycle {
             log.info("Initial-inventory sweeper is off (feature or sweeper flag disabled)");
             return;
         }
-        if (leaseProblem != null) {
-            log.error("Initial-inventory sweeper NOT running: {}", leaseProblem);
-            return;
-        }
         if (tick.isZero() || tick.isNegative()) {
             return;   // manual mode (tests): runOnce() only
         }
-        boolean ready;
-        try {
-            ready = store.rowExists();
-        } catch (RuntimeException ex) {
-            ready = false;   // e.g. a schema without V84; never fail application start-up for this
+        synchronized (lifecycle) {
+            if (executor != null) {
+                return;   // idempotent: never a second scheduler
+            }
+            state = State.STARTING;
+            nextProbeAt = nanoTime.getAsLong();
+            transientDelayNanos = 0;
+            ScheduledExecutorService ses = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "auto-initial-inventory-sweeper");
+                t.setDaemon(true);
+                return t;
+            });
+            // The first tick runs at once and checks readiness on this thread, not the start-up thread.
+            ses.scheduleWithFixedDelay(this::tickSafely, 0, tick.toMillis(), TimeUnit.MILLISECONDS);
+            executor = ses;
         }
-        if (!ready) {
-            log.warn("Initial-inventory sweeper disabled: checkpoint row missing (V84 not applied?)");
-            return;
-        }
-        ScheduledExecutorService ses = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "auto-initial-inventory-sweeper");
-            t.setDaemon(true);
-            return t;
-        });
-        ses.scheduleWithFixedDelay(this::tickSafely, tick.toMillis(), tick.toMillis(), TimeUnit.MILLISECONDS);
-        executor = ses;
     }
 
     @Override
     public void stop() {
-        ScheduledExecutorService ses = executor;
-        executor = null;
+        ScheduledExecutorService ses;
+        synchronized (lifecycle) {
+            ses = executor;
+            executor = null;
+            state = State.OFF;
+        }
         if (ses != null) {
             ses.shutdown();
             try {
