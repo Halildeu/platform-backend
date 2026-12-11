@@ -26,7 +26,10 @@ import java.util.function.Supplier;
  *       Only an empty raw window is the end of the table (wrap).</li>
  *   <li>Walk it in id order. An eligible row costs one attempt whatever the
  *       outcome (queued, no-op, failure, timeout). Before each new attempt the
- *       lease must still be held with room for one evaluation. The time budget
+ *       lease is RENEWED atomically (token + still valid by the database clock) and
+ *       the progress so far is written with it, so every attempt starts with a full
+ *       lease and a lost FINISH only loses the last attempt (Codex 5th review N2:
+ *       each short call may wait for its own pooled connection). The time budget
  *       starts when the window has been read, and the FIRST attempt is exempt
  *       from it, so a slow connection or query can never turn into a round that
  *       claims and finishes without progress.</li>
@@ -42,8 +45,12 @@ final class InitialInventorySweepRound {
     interface Checkpoint {
         Optional<Claim> claim(UUID token, Duration lease);
 
-        /** Lease still held with at least {@code margin} left. */
-        boolean owns(UUID token, Duration margin);
+        /**
+         * Atomically, while {@code token} still holds an unexpired lease: extend it to
+         * {@code lease} from now and persist {@code cursor} (progress so far). An expired
+         * or superseded holder changes nothing and gets {@code false}.
+         */
+        boolean renew(UUID token, UUID cursor, Duration lease);
 
         /**
          * Write the round's result if the lease is still valid. {@code writeCursor=false}
@@ -71,14 +78,18 @@ final class InitialInventorySweepRound {
     }
 
     record Settings(int window, int maxAttempts, Duration evaluationBudget, Duration lease,
-                    Duration period, Duration ownsMargin, Duration freshness, Duration clockSkew) {
+                    Duration period, Duration freshness, Duration clockSkew) {
     }
 
-    enum Kind { SKIPPED, PROGRESS, END_OF_TABLE, WINDOW_FAILED, LEASE_LOST, NO_PROGRESS }
+    /**
+     * {@code LEASE_LOST_AFTER_PROGRESS}: FINISH was refused, but renewals had already
+     * persisted a cursor past the round's start.
+     */
+    enum Kind { SKIPPED, PROGRESS, END_OF_TABLE, WINDOW_FAILED, LEASE_LOST, LEASE_LOST_AFTER_PROGRESS, NO_PROGRESS }
 
     record Outcome(Kind kind, int attempts, int failures, UUID cursor) {
         boolean progressed() {
-            return kind == Kind.PROGRESS || kind == Kind.END_OF_TABLE;
+            return kind == Kind.PROGRESS || kind == Kind.END_OF_TABLE || kind == Kind.LEASE_LOST_AFTER_PROGRESS;
         }
     }
 
@@ -124,6 +135,7 @@ final class InitialInventorySweepRound {
         long budgetStart = nanoTime.getAsLong();
         long budget = settings.evaluationBudget().toNanos();
         UUID safe = start;
+        UUID persisted = start;
         int attempts = 0;
         int failures = 0;
         for (Row row : rows) {
@@ -134,9 +146,10 @@ final class InitialInventorySweepRound {
                 break;
             }
             if (isCandidate(row, clock.instant(), settings.freshness(), settings.clockSkew())) {
-                if (!ownsSafely(token)) {
-                    break;
+                if (!renewSafely(token, safe)) {
+                    return leaseLost(start, persisted, attempts, failures);
                 }
+                persisted = safe;
                 attempts++;
                 try {
                     evaluator.evaluate(row.tenantId(), row.id());
@@ -151,20 +164,26 @@ final class InitialInventorySweepRound {
         }
         boolean written = checkpoint.finish(token, safe, true, settings.period());
         if (!written) {
-            log.warn("Initial-inventory sweep: lease lost or expired; cursor not written");
-            return new Outcome(Kind.LEASE_LOST, attempts, failures, start);
+            return leaseLost(start, persisted, attempts, failures);
         }
         boolean moved = attempts > 0 || !Objects.equals(safe, start);
         return new Outcome(moved ? Kind.PROGRESS : Kind.NO_PROGRESS, attempts, failures, safe);
     }
 
-    private boolean ownsSafely(UUID token) {
+    private boolean renewSafely(UUID token, UUID cursor) {
         try {
-            return checkpoint.owns(token, settings.ownsMargin());
+            return checkpoint.renew(token, cursor, settings.lease());
         } catch (RuntimeException ex) {
-            log.warn("Initial-inventory sweep: lease check failed ({})", ex.getClass().getSimpleName());
+            log.warn("Initial-inventory sweep: lease renewal failed ({})", ex.getClass().getSimpleName());
             return false;
         }
+    }
+
+    private static Outcome leaseLost(UUID start, UUID persisted, int attempts, int failures) {
+        boolean moved = !Objects.equals(persisted, start);
+        log.warn("Initial-inventory sweep: lease lost or expired; {}",
+                moved ? "progress kept up to the last renewal" : "cursor not written");
+        return new Outcome(moved ? Kind.LEASE_LOST_AFTER_PROGRESS : Kind.LEASE_LOST, attempts, failures, persisted);
     }
 
     /**

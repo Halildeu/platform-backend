@@ -42,6 +42,7 @@ public class InitialInventorySweeper implements SmartLifecycle {
     private final Duration tick;
     private final InitialInventorySweepRound round;
     private final JdbcInitialInventorySweepStore store;
+    private final String leaseProblem;
     private volatile ScheduledExecutorService executor;
 
     public InitialInventorySweeper(
@@ -65,23 +66,47 @@ public class InitialInventorySweeper implements SmartLifecycle {
             @Value("${endpoint-admin.commands.auto-initial-inventory.sweeper-statement-timeout:PT2S}") Duration shortTimeout,
             @Value("${endpoint-admin.commands.auto-initial-inventory.heartbeat-clock-skew:PT30S}") Duration clockSkew,
             @Value("${endpoint-admin.device-staleness.stale-ttl:PT5M}") Duration freshness,
-            @Value("${spring.jpa.properties.hibernate.default_schema:endpoint_admin_service}") String schema) {
+            @Value("${spring.jpa.properties.hibernate.default_schema:endpoint_admin_service}") String schema,
+            @Value("${spring.datasource.hikari.connection-timeout:30000}") long connectionTimeoutMillis) {
         this.active = service.isEnabled() && sweeperEnabled;
         this.tick = tick;
         this.store = new JdbcInitialInventorySweepStore(jdbc, transactionManager, mapper, shortTimeout,
                 windowTimeout, schema);
         InitialInventorySweepEvaluator evaluator = new InitialInventorySweepEvaluator(service, deviceRepository,
                 heartbeatRepository, transactionManager, jdbc, clock, evalTimeout, lockTimeout, freshness, clockSkew);
-        // Room left on the lease before a NEW attempt may start: one evaluation + finish + margin.
-        Duration ownsMargin = evalTimeout.plus(shortTimeout).plusSeconds(5);
+        this.leaseProblem = leaseContractViolation(lease, Duration.ofMillis(Math.max(0, connectionTimeoutMillis)),
+                windowTimeout, evalTimeout, shortTimeout);
         this.round = new InitialInventorySweepRound(store, store, evaluator, clock, System::nanoTime,
                 UUID::randomUUID, new InitialInventorySweepRound.Settings(Math.max(1, window),
-                        Math.max(1, maxAttempts), budget, lease, period, ownsMargin, freshness, clockSkew));
+                        Math.max(1, maxAttempts), budget, lease, period, freshness, clockSkew));
     }
 
-    /** One round now (operations and tests); a no-op unless both flags are on. */
+    /** Commit, scheduling and short-pause slack inside one lease (ADR rev 5). */
+    static final Duration LEASE_SLACK = Duration.ofSeconds(5);
+
+    /**
+     * Lease contract (Codex 5th review N2). Every short call may wait for its own pooled
+     * connection (Tacq). Between two lease writes (claim/renew -> renew/finish) at most one
+     * window read or one evaluation runs, followed by the next write:
+     * {@code L >= 2*Tacq + max(Twindow, Teval) + Tstmt + slack}. The lease is never
+     * silently stretched: a violation is reported and the sweeper does not run.
+     *
+     * @return {@code null} when the contract holds, otherwise the reason
+     */
+    static String leaseContractViolation(Duration lease, Duration acquire, Duration window, Duration eval,
+                                         Duration statement) {
+        Duration slowest = window.compareTo(eval) >= 0 ? window : eval;
+        Duration required = acquire.multipliedBy(2).plus(slowest).plus(statement).plus(LEASE_SLACK);
+        if (lease.compareTo(required) < 0) {
+            return "sweeper-lease " + lease + " is shorter than 2 x connection-timeout + max(window, evaluation)"
+                    + " timeout + statement timeout + " + LEASE_SLACK + " = " + required;
+        }
+        return null;
+    }
+
+    /** One round now (operations and tests); a no-op unless both flags are on and the lease contract holds. */
     InitialInventorySweepRound.Outcome runOnce() {
-        if (!active) {
+        if (!active || leaseProblem != null) {
             return new InitialInventorySweepRound.Outcome(InitialInventorySweepRound.Kind.SKIPPED, 0, 0, null);
         }
         return round.run();
@@ -103,6 +128,10 @@ public class InitialInventorySweeper implements SmartLifecycle {
     public void start() {
         if (!active) {
             log.info("Initial-inventory sweeper is off (feature or sweeper flag disabled)");
+            return;
+        }
+        if (leaseProblem != null) {
+            log.error("Initial-inventory sweeper NOT running: {}", leaseProblem);
             return;
         }
         if (tick.isZero() || tick.isNegative()) {

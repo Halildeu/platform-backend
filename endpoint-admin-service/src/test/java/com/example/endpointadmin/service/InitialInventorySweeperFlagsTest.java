@@ -33,7 +33,7 @@ class InitialInventorySweeperFlagsTest {
                 new ObjectMapper(), Clock.systemUTC(), sweeperEnabled, Duration.ofSeconds(15), Duration.ofSeconds(60),
                 1000, 100, Duration.ofSeconds(20), Duration.ofSeconds(120), Duration.ofSeconds(10),
                 Duration.ofSeconds(5), Duration.ofSeconds(10), Duration.ofSeconds(2), Duration.ofSeconds(30),
-                Duration.ofMinutes(5), "public");
+                Duration.ofMinutes(5), "public", 30_000L);
         sweeper.start();
         InitialInventorySweepRound.Outcome outcome = sweeper.runOnce();
         sweeper.stop();

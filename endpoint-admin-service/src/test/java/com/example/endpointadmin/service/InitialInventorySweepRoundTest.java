@@ -59,7 +59,11 @@ class InitialInventorySweepRoundTest {
         Instant nextRunAt = T0;
         int finishesWritten;
         int claims;
-        boolean ownsFails;
+        boolean renewFails;
+        boolean finishFails;
+        int renewsWritten;
+        /** Pool wait + SQL of every short checkpoint call (Codex N2: each call borrows anew). */
+        Duration callCost = Duration.ZERO;
 
         FakeCheckpoint(Time time) {
             this.time = time;
@@ -78,17 +82,23 @@ class InitialInventorySweepRoundTest {
         }
 
         @Override
-        public boolean owns(UUID t, Duration margin) {
-            if (ownsFails) {
-                return false;
+        public boolean renew(UUID t, UUID c, Duration lease) {
+            time.advance(callCost);
+            Instant now = time.now();
+            if (renewFails || !t.equals(token) || leaseUntil == null || !leaseUntil.isAfter(now)) {
+                return false;   // same fencing as finish: wrong token OR lease already expired
             }
-            return t.equals(token) && leaseUntil != null && leaseUntil.isAfter(time.now().plus(margin));
+            leaseUntil = now.plus(lease);
+            cursor = c;
+            renewsWritten++;
+            return true;
         }
 
         @Override
         public boolean finish(UUID t, UUID c, boolean writeCursor, Duration period) {
+            time.advance(callCost);
             Instant now = time.now();
-            if (!t.equals(token) || leaseUntil == null || !leaseUntil.isAfter(now)) {
+            if (finishFails || !t.equals(token) || leaseUntil == null || !leaseUntil.isAfter(now)) {
                 return false;   // fencing: wrong token OR lease already expired
             }
             if (writeCursor) {
@@ -179,7 +189,7 @@ class InitialInventorySweepRoundTest {
         LongSupplier nanos = () -> time.nanos;
         return new InitialInventorySweepRound(cp, w, ev, clock, nanos, UUID::randomUUID,
                 new InitialInventorySweepRound.Settings(window, attempts, budget, Duration.ofSeconds(120),
-                        Duration.ofSeconds(60), Duration.ofSeconds(17), FRESH, SKEW));
+                        Duration.ofSeconds(60), FRESH, SKEW));
     }
 
     private static List<Device> fleet(int n, java.util.function.IntPredicate eligible) {
@@ -321,13 +331,12 @@ class InitialInventorySweepRoundTest {
         ev.cost = Duration.ofSeconds(125);  // one evaluation outlives the 120 s lease (e.g. a long pause)
         InitialInventorySweepRound r = round(cp, new FakeWindow(devices, time), ev, time, 3, 3,
                 Duration.ofHours(1));
-        cp.ownsFails = false;
 
         InitialInventorySweepRound.Outcome o = r.run();
         assertThat(o.kind()).isEqualTo(InitialInventorySweepRound.Kind.LEASE_LOST);
         assertThat(cp.cursor).as("checkpoint untouched").isNull();
         assertThat(cp.finishesWritten).isZero();
-        assertThat(ev.attempted).as("no new attempt once the lease margin was gone").hasSize(1);
+        assertThat(ev.attempted).as("no new attempt once the lease could not be renewed").hasSize(1);
     }
 
     @Test
@@ -397,6 +406,88 @@ class InitialInventorySweepRoundTest {
         assertThat(InitialInventorySweepRound.isCandidate(new InitialInventorySweepRound.Row(id, id,
                 DeviceStatus.ONLINE, false, true, now, List.of("COLLECT_INVENTORY")), now, FRESH, SKEW))
                 .as("a collect that can still be delivered makes the evaluation a no-op").isFalse();
+    }
+
+    // ---- Codex 5th review N2: separate pool waits per call -------------------------------
+
+    @Test
+    void separatePoolWaitsPerCallMustNotPinTheCursorOnAFailingFirstDevice() {
+        // Codex trace (L=120, T=20, Hikari connection-timeout 30 s), every wait < 30 s:
+        // WINDOW 29+9 -> 38, lease check 29+1 -> 68, evaluation 29+5 (fails) -> 102,
+        // FINISH 29+1 -> 132 > 120. Each call is bounded, yet the checkpoint never moves
+        // and the same first device is retried every round.
+        Time time = new Time();
+        List<Device> devices = fleet(6, i -> true);
+        FakeCheckpoint cp = new FakeCheckpoint(time);
+        cp.callCost = Duration.ofSeconds(30);
+        FakeWindow w = new FakeWindow(devices, time);
+        w.readCost = Duration.ofSeconds(38);
+        FakeEvaluator ev = new FakeEvaluator(time);
+        ev.cost = Duration.ofSeconds(34);
+        ev.failing.add(devices.get(0).id());
+        InitialInventorySweepRound r = round(cp, w, ev, time, 6, 100, Duration.ofSeconds(20));
+
+        for (int i = 0; i < 6; i++) {
+            r.run();
+            time.advance(Duration.ofSeconds(121));
+        }
+        assertThat(cp.cursor).as("persistent checkpoint advanced").isNotNull();
+        assertThat(ev.attempted).as("devices after the failing first one were reached")
+                .contains(devices.get(1).id(), devices.get(2).id());
+        assertThat(ev.attempted.stream().filter(devices.get(0).id()::equals).count())
+                .as("the failing first device is not retried every round").isLessThan(6);
+    }
+
+    @Test
+    void progressPersistedByRenewalsSurvivesALostFinish() {
+        Time time = new Time();
+        List<Device> devices = fleet(6, i -> true);
+        FakeCheckpoint cp = new FakeCheckpoint(time);
+        cp.finishFails = true;   // e.g. FINISH cannot get a connection before the lease ends
+        FakeEvaluator ev = new FakeEvaluator(time);
+        InitialInventorySweepRound r = round(cp, new FakeWindow(devices, time), ev, time, 6, 3,
+                Duration.ofSeconds(20));
+
+        InitialInventorySweepRound.Outcome o = r.run();
+        assertThat(o.kind()).isEqualTo(InitialInventorySweepRound.Kind.LEASE_LOST_AFTER_PROGRESS);
+        assertThat(o.progressed()).isTrue();
+        assertThat(cp.cursor).as("persisted before the 3rd attempt").isEqualTo(devices.get(1).id());
+
+        cp.finishFails = false;
+        time.advance(Duration.ofSeconds(121));   // lost lease expires; next claim resumes
+        r.run();
+        assertThat(ev.attempted.subList(3, 6)).as("only the last unconfirmed attempt is repeated")
+                .containsExactly(devices.get(2).id(), devices.get(3).id(), devices.get(4).id());
+    }
+
+    @Test
+    void anExpiredOrSupersededHolderCannotRenewOrMoveTheCursor() {
+        Time time = new Time();
+        FakeCheckpoint cp = new FakeCheckpoint(time);
+        UUID old = UUID.randomUUID();
+        assertThat(cp.claim(old, Duration.ofSeconds(120))).isPresent();
+        time.advance(Duration.ofSeconds(121));
+        assertThat(cp.renew(old, UUID.randomUUID(), Duration.ofSeconds(120))).as("expired, no new owner").isFalse();
+        assertThat(cp.cursor).isNull();
+        UUID fresh = UUID.randomUUID();
+        assertThat(cp.claim(fresh, Duration.ofSeconds(120))).isPresent();
+        assertThat(cp.renew(old, UUID.randomUUID(), Duration.ofSeconds(120))).as("superseded").isFalse();
+        assertThat(cp.cursor).isNull();
+        assertThat(cp.token).isEqualTo(fresh);
+    }
+
+    @Test
+    void theLeaseContractCoversTwoConnectionWaitsPerStep() {
+        Duration acq = Duration.ofSeconds(30);
+        Duration ten = Duration.ofSeconds(10);
+        Duration two = Duration.ofSeconds(2);
+        // defaults: 2*30 + 10 + 2 + 5 = 77 <= 120
+        assertThat(InitialInventorySweeper.leaseContractViolation(Duration.ofSeconds(120), acq, ten, ten, two)).isNull();
+        assertThat(InitialInventorySweeper.leaseContractViolation(Duration.ofSeconds(77), acq, ten, ten, two)).isNull();
+        assertThat(InitialInventorySweeper.leaseContractViolation(Duration.ofSeconds(76), acq, ten, ten, two))
+                .contains("sweeper-lease");
+        assertThat(InitialInventorySweeper.leaseContractViolation(Duration.ofSeconds(90), acq,
+                Duration.ofSeconds(30), ten, two)).as("the slower of window / evaluation counts: 2*30+30+2+5 s").contains("PT1M37S");
     }
 
     // ---- property check ----------------------------------------------------------------

@@ -38,10 +38,13 @@ final class JdbcInitialInventorySweepStore
                AND (lease_until IS NULL OR lease_until <= clock_timestamp())
             RETURNING cursor_id
             """;
-    private static final String OWNS = """
-            SELECT count(*) FROM %1$sendpoint_scheduler_checkpoints
-             WHERE name = ? AND lease_token = ?
-               AND lease_until > clock_timestamp() + make_interval(secs => ?)
+    // Codex 5th review N2: renew = token + still valid by the DB clock, in one statement;
+    // it extends the lease from NOW and persists the progress so far (small checkpoint unit).
+    private static final String RENEW = """
+            UPDATE %1$sendpoint_scheduler_checkpoints
+               SET cursor_id = ?, lease_until = clock_timestamp() + make_interval(secs => ?),
+                   updated_at = clock_timestamp()
+             WHERE name = ? AND lease_token = ? AND lease_until > clock_timestamp()
             """;
     private static final String FINISH_WITH_CURSOR = """
             UPDATE %1$sendpoint_scheduler_checkpoints
@@ -83,7 +86,7 @@ final class JdbcInitialInventorySweepStore
 
     private final JdbcTemplate jdbc;
     private final String claimSql;
-    private final String ownsSql;
+    private final String renewSql;
     private final String finishWithCursorSql;
     private final String finishKeepCursorSql;
     private final String windowFirstSql;
@@ -106,7 +109,7 @@ final class JdbcInitialInventorySweepStore
         }
         String prefix = resolved.isEmpty() ? "" : resolved + ".";
         this.claimSql = CLAIM.formatted(prefix);
-        this.ownsSql = OWNS.formatted(prefix);
+        this.renewSql = RENEW.formatted(prefix);
         this.finishWithCursorSql = FINISH_WITH_CURSOR.formatted(prefix);
         this.finishKeepCursorSql = FINISH_KEEP_CURSOR.formatted(prefix);
         this.windowFirstSql = WINDOW_FIRST.formatted(prefix);
@@ -134,9 +137,9 @@ final class JdbcInitialInventorySweepStore
     }
 
     @Override
-    public boolean owns(UUID token, Duration margin) {
-        Integer n = inTransaction(shortStatementTimeout, true,
-                () -> jdbc.queryForObject(ownsSql, Integer.class, NAME, token, seconds(margin)));
+    public boolean renew(UUID token, UUID cursor, Duration lease) {
+        Integer n = inTransaction(shortStatementTimeout, false,
+                () -> jdbc.update(renewSql, cursor, seconds(lease), NAME, token));
         return n != null && n == 1;
     }
 

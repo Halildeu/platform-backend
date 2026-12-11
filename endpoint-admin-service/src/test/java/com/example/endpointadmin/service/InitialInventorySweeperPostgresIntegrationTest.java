@@ -148,7 +148,7 @@ class InitialInventorySweeperPostgresIntegrationTest {
         assertThat(store.claim(oldToken, Duration.ofMillis(800))).isPresent();
         Thread.sleep(1_200);
         assertThat(store.claim(newToken, Duration.ofSeconds(120))).isPresent();
-        assertThat(store.owns(oldToken, Duration.ZERO)).isFalse();
+        assertThat(store.renew(oldToken, UUID.randomUUID(), Duration.ofSeconds(120))).as("superseded").isFalse();
         assertThat(store.finish(oldToken, UUID.randomUUID(), true, Duration.ofSeconds(60))).isFalse();
         UUID mine = UUID.randomUUID();
         assertThat(store.finish(newToken, mine, true, Duration.ofSeconds(60))).isTrue();
@@ -157,13 +157,25 @@ class InitialInventorySweeperPostgresIntegrationTest {
     }
 
     @Test
-    void ownsRequiresRoomForOneMoreEvaluation() {
+    void renewExtendsAValidLeaseAndPersistsProgress_butNeverForAnExpiredOrForeignToken() throws Exception {
         JdbcInitialInventorySweepStore store = store();
         UUID token = UUID.randomUUID();
-        assertThat(store.claim(token, Duration.ofSeconds(10))).isPresent();
-        assertThat(store.owns(token, Duration.ofSeconds(5))).isTrue();
-        assertThat(store.owns(token, Duration.ofSeconds(15))).isFalse();
-        assertThat(store.owns(UUID.randomUUID(), Duration.ZERO)).isFalse();
+        UUID progress = UUID.randomUUID();
+        assertThat(store.claim(token, Duration.ofMillis(800))).isPresent();
+        assertThat(store.renew(UUID.randomUUID(), progress, Duration.ofSeconds(120))).as("foreign").isFalse();
+        assertThat(store.renew(token, progress, Duration.ofSeconds(2))).isTrue();
+        assertThat(jdbc.queryForObject("SELECT cursor_id FROM endpoint_scheduler_checkpoints", UUID.class))
+                .as("progress persisted by the renewal").isEqualTo(progress);
+        Thread.sleep(1_200);   // past the ORIGINAL 800 ms lease, inside the renewed one
+        assertThat(store.finish(token, progress, true, Duration.ZERO)).as("renewed lease still valid").isTrue();
+
+        UUID late = UUID.randomUUID();
+        assertThat(store.claim(late, Duration.ofMillis(800))).isPresent();
+        Thread.sleep(1_200);
+        assertThat(store.renew(late, UUID.randomUUID(), Duration.ofSeconds(120)))
+                .as("expired, even with no new owner").isFalse();
+        assertThat(jdbc.queryForObject("SELECT cursor_id FROM endpoint_scheduler_checkpoints", UUID.class))
+                .isEqualTo(progress);
     }
 
     @Test
