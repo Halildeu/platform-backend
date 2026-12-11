@@ -127,6 +127,17 @@ class InitialInventoryAutoCollectListenerTest {
         assertThat(ranOn.get(0).getName()).startsWith("auto-initial-inventory-");
     }
 
+    /** Fresh ids sorted by ring position as seen from a cursor at 0 (closest first). */
+    private static UUID[] ascendingOnTheRing(int count) {
+        List<UUID> ids = new java.util.ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            ids.add(UUID.randomUUID());
+        }
+        ids.sort((x, y) -> Long.compareUnsigned(InitialInventoryAutoCollectListener.ringPosition(x) - 1,
+                InitialInventoryAutoCollectListener.ringPosition(y) - 1));
+        return ids.toArray(new UUID[0]);
+    }
+
     @Test
     void aFullWorkerParksTheTriggerAndOnlyAFullAdmissionAreaDropsIt_neverOnTheHeartbeatThread()
             throws InterruptedException {
@@ -144,8 +155,9 @@ class InitialInventoryAutoCollectListenerTest {
         });
         UUID running = UUID.randomUUID();
         UUID queued = UUID.randomUUID();
-        UUID parked = UUID.randomUUID();
-        UUID overflow = UUID.randomUUID();
+        UUID[] ring = ascendingOnTheRing(2);
+        UUID parked = ring[0];   // closer to the cursor: keeps its place
+        UUID overflow = ring[1]; // farther: dropped while the area is full
 
         listener.onHeartbeatRecorded(heartbeat(running));
         assertThat(busy.await(10, TimeUnit.SECONDS)).isTrue();
@@ -158,22 +170,20 @@ class InitialInventoryAutoCollectListenerTest {
         assertThat(tookMs).as("the heartbeat thread does not wait for the worker").isLessThan(200);
         assertThat(listener.waitingDevices()).as("the parked trigger waits, bounded").isEqualTo(1);
         assertThat(listener.droppedTriggers()).as("only the trigger beyond the admission area").isEqualTo(1);
-        assertThat(listener.droppedDevicesRemembered()).isEqualTo(1);
         release.countDown();
         assertThat(listener.awaitIdle(IDLE)).isTrue();
         assertThat(ranOn).containsOnlyKeys(running, queued, parked).doesNotContainValue(caller);
         assertThat(logs.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
                 .contains("dropped").contains(overflow.toString()));
 
-        // Recovery: the dropped device's next heartbeat is admitted and it is forgotten as dropped.
+        // Recovery: the dropped device's next heartbeat is admitted.
         listener.onHeartbeatRecorded(heartbeat(overflow));
         assertThat(listener.awaitIdle(IDLE)).isTrue();
         verify(service).enqueueIfNeeded(TENANT, overflow);
-        assertThat(listener.droppedDevicesRemembered()).isZero();
     }
 
     @Test
-    void aPreviouslyDroppedDeviceTakesThePlaceOfAnOrdinaryWaiterInTheNextBurst() throws InterruptedException {
+    void theCursorRotatesSoTheWaiterThatLostOneBurstWinsTheNext() throws InterruptedException {
         listener.destroy();
         listener = listener(1, 1);
         java.util.concurrent.atomic.AtomicReference<CountDownLatch> release =
@@ -189,33 +199,117 @@ class InitialInventoryAutoCollectListenerTest {
             return Optional.empty();
         });
         UUID a = UUID.randomUUID();
-        UUID b = UUID.randomUUID();
-        UUID tail = UUID.randomUUID();
+        UUID[] ring = ascendingOnTheRing(2);
+        UUID near = ring[0];
+        UUID far = ring[1];
 
-        // Burst 1 in a fixed order: blocker runs, a queued, b waits, tail dropped.
+        // Burst 1, arrival order far then near: near is closer to the cursor and takes far's place.
         listener.onHeartbeatRecorded(heartbeat(blocker));
         assertThat(busy.get().await(10, TimeUnit.SECONDS)).isTrue();
         listener.onHeartbeatRecorded(heartbeat(a));
-        listener.onHeartbeatRecorded(heartbeat(b));
-        listener.onHeartbeatRecorded(heartbeat(tail));
-        assertThat(listener.droppedTriggers()).isEqualTo(1);
+        listener.onHeartbeatRecorded(heartbeat(far));
+        listener.onHeartbeatRecorded(heartbeat(near));
         release.get().countDown();
         assertThat(listener.awaitIdle(IDLE)).isTrue();
-        verify(service, never()).enqueueIfNeeded(TENANT, tail);
+        verify(service).enqueueIfNeeded(TENANT, near);
+        verify(service, never()).enqueueIfNeeded(TENANT, far);
 
-        // Burst 2, same order: the remembered tail device displaces the newest ordinary waiter.
+        // Burst 2, same order: the cursor moved to near, which is now the farthest - far wins.
         release.set(new CountDownLatch(1));
         busy.set(new CountDownLatch(1));
         listener.onHeartbeatRecorded(heartbeat(blocker));
         assertThat(busy.get().await(10, TimeUnit.SECONDS)).isTrue();
         listener.onHeartbeatRecorded(heartbeat(a));
-        listener.onHeartbeatRecorded(heartbeat(b));
-        listener.onHeartbeatRecorded(heartbeat(tail));
+        listener.onHeartbeatRecorded(heartbeat(far));
+        listener.onHeartbeatRecorded(heartbeat(near));
         release.get().countDown();
         assertThat(listener.awaitIdle(IDLE)).isTrue();
+        verify(service).enqueueIfNeeded(TENANT, far);
+        verify(service, times(1)).enqueueIfNeeded(TENANT, near);
+    }
 
-        verify(service).enqueueIfNeeded(TENANT, tail);
-        assertThat(listener.droppedDevicesRemembered()).as("b was displaced and is now remembered").isEqualTo(1);
+    @Test
+    void identicalBurstsLargerThanAnyPerDeviceMemoryStillServeTheWholeFleet() throws InterruptedException {
+        // Cross-AI review R2 (3rd round): a fixed fleet, the same heartbeat order every burst, each
+        // burst after the recheck interval, workers held while the burst is admitted, everything
+        // drained between bursts. 3,000 devices against 2 workers + 100 queue + 100 admission area.
+        listener.destroy();
+        listener = new InitialInventoryAutoCollectListener(service,
+                InitialInventoryAutoCollectListener.newWorker(2, 100), Duration.ofMillis(20));
+        List<UUID> fleet = new java.util.ArrayList<>();
+        for (int i = 0; i < 3_000; i++) {
+            fleet.add(UUID.randomUUID());
+        }
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> started =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> release =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.Set<UUID> served = ConcurrentHashMap.newKeySet();
+        when(service.enqueueIfNeeded(eq(TENANT), any())).thenAnswer(inv -> {
+            UUID device = inv.getArgument(1);
+            served.add(device);
+            if (device.equals(fleet.get(0)) || device.equals(fleet.get(1))) {
+                started.get().countDown();
+                release.get().await(10, TimeUnit.SECONDS);
+            }
+            return Optional.empty();
+        });
+        int bursts = 0;
+        int maxWaiting = 0;
+        while (served.size() < fleet.size() && bursts < 60) {
+            bursts++;
+            started.set(new CountDownLatch(2));
+            release.set(new CountDownLatch(1));
+            listener.onHeartbeatRecorded(heartbeat(fleet.get(0)));
+            listener.onHeartbeatRecorded(heartbeat(fleet.get(1)));
+            assertThat(started.get().await(10, TimeUnit.SECONDS)).isTrue();
+            for (int i = 2; i < fleet.size(); i++) {
+                listener.onHeartbeatRecorded(heartbeat(fleet.get(i)));
+            }
+            maxWaiting = Math.max(maxWaiting, listener.waitingDevices());
+            release.get().countDown();
+            assertThat(listener.awaitIdle(IDLE)).isTrue();
+            Thread.sleep(30);
+        }
+        assertThat(served).as("no device of the fixed fleet stays out for good").hasSize(fleet.size());
+        assertThat(bursts).as("about (3000 - 102) / 100 bursts, not unbounded").isLessThanOrEqualTo(40);
+        assertThat(maxWaiting).isLessThanOrEqualTo(100);
+    }
+
+    @Test
+    void theAdmissionAreaStaysWithinItsBoundUnderConcurrentHeartbeats() throws Exception {
+        listener.destroy();
+        listener = listener(1, 50);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch busy = new CountDownLatch(1);
+        when(service.enqueueIfNeeded(eq(TENANT), any())).thenAnswer(inv -> {
+            busy.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            return Optional.empty();
+        });
+        listener.onHeartbeatRecorded(heartbeat(UUID.randomUUID()));
+        assertThat(busy.await(10, TimeUnit.SECONDS)).isTrue();
+        java.util.concurrent.ExecutorService senders = java.util.concurrent.Executors.newFixedThreadPool(32);
+        java.util.concurrent.atomic.AtomicInteger maxWaiting = new java.util.concurrent.atomic.AtomicInteger();
+        List<java.util.concurrent.Future<?>> jobs = new java.util.ArrayList<>();
+        for (int t = 0; t < 32; t++) {
+            jobs.add(senders.submit(() -> {
+                for (int i = 0; i < 200; i++) {
+                    listener.onHeartbeatRecorded(heartbeat(UUID.randomUUID()));
+                    maxWaiting.accumulateAndGet(listener.waitingDevices(), Math::max);
+                }
+            }));
+        }
+        for (java.util.concurrent.Future<?> job : jobs) {
+            job.get(30, TimeUnit.SECONDS);
+        }
+        senders.shutdown();
+        assertThat(maxWaiting.get()).as("strict bound, no soft cap").isLessThanOrEqualTo(50);
+        assertThat(listener.waitingDevices()).isEqualTo(50);
+        assertThat(listener.droppedTriggers()).as("every trigger beyond queue + area is dropped")
+                .isEqualTo(32L * 200 - 50 - 50);
+        release.countDown();
+        assertThat(listener.awaitIdle(IDLE)).isTrue();
     }
 
     @Test

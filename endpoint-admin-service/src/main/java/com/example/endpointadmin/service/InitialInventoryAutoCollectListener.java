@@ -11,7 +11,7 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 import java.time.Duration;
-import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -46,27 +46,28 @@ import java.util.concurrent.atomic.AtomicLong;
  *       {@code recheck-interval} has passed, so devices that are already
  *       served cannot keep a full queue to themselves and starve the
  *       others;</li>
- *   <li>the heartbeat thread never runs the work itself and never waits.</li>
+ *   <li>the heartbeat thread never runs the work itself and never touches the
+ *       database; it only takes a short lock to place the trigger.</li>
  * </ul>
  *
- * <p>Cross-AI review R2 — fair admission with bounded backpressure. When the
- * worker queue is full a trigger is not simply dropped (that let devices that
- * were already served refill the queue in every later burst while the same
- * tail device never got in). It waits in a small admission area in front of
- * the worker, as large as the worker queue, which is drained into the worker
- * whenever it has room. A newcomer never overtakes a device already waiting.
- * A device whose trigger had to be dropped because that area was also full is
- * remembered (bounded) with the time of its first drop and gets the priority
- * lane next time: it is admitted ahead of ordinary waiters, longest-dropped
- * first, and if the area is full it takes the place of the newest ordinary
- * waiter, or else of a priority waiter that was dropped more recently than
- * itself (which is dropped again, keeping its original drop time). Ordering by
- * drop time rather than by arrival is what keeps the same burst order from
- * shutting out the same tail devices again and again, so a device that keeps
- * sending heartbeats is admitted after a bounded number of bursts. Only a shutdown or a full priority lane drops a trigger outright;
- * the state lives in the database and the next heartbeat triggers again,
- * which is safe because the service is idempotent under the device row lock.
- * All of this is per instance; uniqueness across instances is the database's.
+ * <p>Cross-AI review R2 — rotating admission with bounded backpressure.
+ * When the worker queue is full a trigger waits in a small admission area in
+ * front of the worker (as large as the worker queue), drained into the worker
+ * whenever it has room. Which waiter goes next is decided by a cursor that
+ * rotates over a fixed ring of device positions (a mixed hash of the device
+ * id): the waiter closest after the cursor is admitted and the cursor moves to
+ * it. When the area is full a newcomer closer to the cursor than the farthest
+ * waiter takes that waiter's place (the waiter is dropped); otherwise the
+ * newcomer is dropped. A device just admitted sits right behind the cursor,
+ * the farthest position, so devices that were served cannot keep the area to
+ * themselves; and as the cursor sweeps the ring every position comes up in
+ * turn whatever order the heartbeats arrive in. So in a finite fleet whose
+ * devices keep sending heartbeats every device is admitted, at the pace the
+ * workers allow; nothing per device is remembered beyond the area itself,
+ * which stays strictly bounded. A dropped trigger is not lost for good: the
+ * state lives in the database and the next heartbeat triggers again, which is
+ * safe because the service is idempotent under the device row lock. All of
+ * this is per instance; uniqueness across instances is the database's.
  * The event carries only the tenant and device ids taken from the authenticated
  * device record, so the worker needs no request or security context.
  */
@@ -75,11 +76,6 @@ import java.util.concurrent.atomic.AtomicLong;
 public class InitialInventoryAutoCollectListener implements DisposableBean {
 
     private static final Logger log = LoggerFactory.getLogger(InitialInventoryAutoCollectListener.class);
-    /** Remembered dropped devices: at most this many times the admission capacity (min 1,000). */
-    private static final int DROPPED_MEMORY_FACTOR = 10;
-    /** A remembered drop older than this many recheck intervals is forgotten (device went silent). */
-    private static final long DROPPED_MEMORY_INTERVALS = 60;
-    private static final long NOT_DROPPED = Long.MIN_VALUE;
 
     private final InitialInventoryAutoCollectService service;
     private final ThreadPoolExecutor worker;
@@ -89,16 +85,15 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
     private final AtomicLong sweeps = new AtomicLong();
     private final long recheckIntervalNanos;
     private final AtomicLong droppedTriggers = new AtomicLong();
-    /** Guards both waiting lanes; held only for O(1) deque work and a non-blocking execute. */
+    /**
+     * Guards the admission area and the cursor. Held for a scan of at most
+     * {@code waitingCapacity} entries and non-blocking {@code execute} calls.
+     */
     private final Object admission = new Object();
-    /** Priority lane ordered by first-drop time, oldest first (ties by device id). */
-    private final java.util.TreeSet<Trigger> waitingPriority = new java.util.TreeSet<>(
-            java.util.Comparator.comparingLong(Trigger::droppedSince).thenComparing(Trigger::deviceId));
-    private final ArrayDeque<Trigger> waitingOrdinary = new ArrayDeque<>();
+    private final ArrayList<Trigger> waiting = new ArrayList<>();
     private final int waitingCapacity;
-    /** Devices whose trigger was dropped, with the drop time; bounded, cleared when served or stale. */
-    private final Map<UUID, Long> droppedSinceNanos = new ConcurrentHashMap<>();
-    private final int droppedMemoryCapacity;
+    /** Ring position of the last waiter admitted to the worker; only moves forward around the ring. */
+    private long cursor;
     private final AtomicLong failedRuns = new AtomicLong();
 
     @Autowired
@@ -122,7 +117,6 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
         this.recheckIntervalNanos = recheckInterval == null || recheckInterval.isNegative()
                 ? 0L : recheckInterval.toNanos();
         this.waitingCapacity = Math.max(1, worker.getQueue().remainingCapacity());
-        this.droppedMemoryCapacity = Math.max(1_000, DROPPED_MEMORY_FACTOR * waitingCapacity);
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
@@ -142,32 +136,25 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
             queuedDevices.remove(deviceId);
             return;
         }
-        Long droppedSince = droppedSinceNanos.get(deviceId);
-        admit(new Trigger(tenantId, deviceId, droppedSince == null ? NOT_DROPPED : droppedSince));
+        admit(new Trigger(tenantId, deviceId, ringPosition(deviceId)));
     }
 
     private void admit(Trigger trigger) {
         Trigger dropped = null;
-        boolean priority = trigger.droppedSince() != NOT_DROPPED;
         synchronized (admission) {
             if (worker.isShutdown()) {
                 dropped = trigger;
-            } else if (waitingPriority.isEmpty() && waitingOrdinary.isEmpty() && tryExecute(trigger)) {
+            } else if (waiting.isEmpty() && tryExecute(trigger)) {
                 return;
-            } else if (waitingPriority.size() + waitingOrdinary.size() < waitingCapacity) {
-                if (priority) {
-                    waitingPriority.add(trigger);
-                } else {
-                    waitingOrdinary.addLast(trigger);
-                }
-            } else if (priority && !waitingOrdinary.isEmpty()) {
-                dropped = waitingOrdinary.pollLast();
-                waitingPriority.add(trigger);
-            } else if (priority && waitingPriority.comparator().compare(trigger, waitingPriority.last()) < 0) {
-                dropped = waitingPriority.pollLast();
-                waitingPriority.add(trigger);
+            } else if (waiting.size() < waitingCapacity) {
+                waiting.add(trigger);
             } else {
-                dropped = trigger;
+                int farthest = farthestWaiter();
+                if (Long.compareUnsigned(distance(trigger), distance(waiting.get(farthest))) < 0) {
+                    dropped = waiting.set(farthest, trigger);
+                } else {
+                    dropped = trigger;
+                }
             }
             promoteWaiting();
         }
@@ -176,23 +163,62 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
         }
     }
 
-    /** Moves waiting triggers into the worker while it accepts them, priority lane first. Hold {@code admission}. */
+    /**
+     * Moves waiters into the worker while it accepts them, closest after the
+     * cursor first, advancing the cursor to each one. Hold {@code admission}.
+     */
     private void promoteWaiting() {
-        while (true) {
-            if (!waitingPriority.isEmpty()) {
-                if (!tryExecute(waitingPriority.first())) {
-                    return;
-                }
-                waitingPriority.pollFirst();
-            } else if (!waitingOrdinary.isEmpty()) {
-                if (!tryExecute(waitingOrdinary.peekFirst())) {
-                    return;
-                }
-                waitingOrdinary.pollFirst();
-            } else {
+        while (!waiting.isEmpty()) {
+            int nearest = nearestWaiter();
+            Trigger next = waiting.get(nearest);
+            if (!tryExecute(next)) {
                 return;
             }
+            removeWaiter(nearest);
+            cursor = next.ringPosition();
         }
+    }
+
+    /** Distance on the ring from just after the cursor; the device at the cursor itself is farthest. */
+    private long distance(Trigger trigger) {
+        return trigger.ringPosition() - cursor - 1;
+    }
+
+    private int nearestWaiter() {
+        int best = 0;
+        for (int i = 1; i < waiting.size(); i++) {
+            if (Long.compareUnsigned(distance(waiting.get(i)), distance(waiting.get(best))) < 0) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private int farthestWaiter() {
+        int worst = 0;
+        for (int i = 1; i < waiting.size(); i++) {
+            if (Long.compareUnsigned(distance(waiting.get(i)), distance(waiting.get(worst))) > 0) {
+                worst = i;
+            }
+        }
+        return worst;
+    }
+
+    private void removeWaiter(int index) {
+        int last = waiting.size() - 1;
+        waiting.set(index, waiting.get(last));
+        waiting.remove(last);
+    }
+
+    /**
+     * Fixed ring position of a device: a 64-bit mix (SplitMix64 finaliser) of its
+     * id, so positions are spread evenly even for time-ordered ids.
+     */
+    static long ringPosition(UUID deviceId) {
+        long z = deviceId.getMostSignificantBits() * 0x9E3779B97F4A7C15L ^ deviceId.getLeastSignificantBits();
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
     }
 
     private boolean tryExecute(Trigger trigger) {
@@ -207,12 +233,9 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
     private void drop(Trigger trigger) {
         UUID deviceId = trigger.deviceId();
         queuedDevices.remove(deviceId);
-        if (!worker.isShutdown() && droppedSinceNanos.size() < droppedMemoryCapacity) {
-            droppedSinceNanos.putIfAbsent(deviceId, System.nanoTime());
-        }
         long dropped = droppedTriggers.incrementAndGet();
         log.warn("First inventory trigger dropped for device {} (admission full or stopping; "
-                + "its next heartbeat gets priority; dropped so far: {})", deviceId, dropped);
+                + "the next heartbeat retries; dropped so far: {})", deviceId, dropped);
     }
 
     private void run(UUID tenantId, UUID deviceId) {
@@ -220,7 +243,6 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
         synchronized (admission) {
             promoteWaiting();
         }
-        droppedSinceNanos.remove(deviceId);
         try {
             service.enqueueIfNeeded(tenantId, deviceId)
                     .ifPresent(commandId -> log.info(
@@ -260,9 +282,6 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
         long lastPrune = lastPruneNanos.get();
         if (now - lastPrune >= recheckIntervalNanos && lastPruneNanos.compareAndSet(lastPrune, now)) {
             lastCheckedNanos.values().removeIf(at -> now - at >= recheckIntervalNanos);
-            // A dropped device that never came back is forgotten after a while.
-            long staleDropNanos = recheckIntervalNanos * DROPPED_MEMORY_INTERVALS;
-            droppedSinceNanos.values().removeIf(at -> now - at >= staleDropNanos);
             sweeps.incrementAndGet();
         }
     }
@@ -277,16 +296,11 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
         return lastCheckedNanos.size();
     }
 
-    /** Triggers waiting in the admission area (both lanes); bounded by the worker queue capacity. */
+    /** Triggers waiting in the admission area; strictly bounded by the worker queue capacity. */
     int waitingDevices() {
         synchronized (admission) {
-            return waitingPriority.size() + waitingOrdinary.size();
+            return waiting.size();
         }
-    }
-
-    /** Devices remembered as dropped (they get the priority lane); bounded. */
-    int droppedDevicesRemembered() {
-        return droppedSinceNanos.size();
     }
 
     /** Triggers dropped because the admission area was full or the listener stopping. */
@@ -316,14 +330,10 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
     public void destroy() throws InterruptedException {
         synchronized (admission) {
             worker.shutdown();
-            for (Trigger waiting : waitingPriority) {
-                queuedDevices.remove(waiting.deviceId());
+            for (Trigger parked : waiting) {
+                queuedDevices.remove(parked.deviceId());
             }
-            for (Trigger waiting : waitingOrdinary) {
-                queuedDevices.remove(waiting.deviceId());
-            }
-            waitingPriority.clear();
-            waitingOrdinary.clear();
+            waiting.clear();
         }
         if (!worker.awaitTermination(5, TimeUnit.SECONDS)) {
             worker.shutdownNow();
@@ -339,8 +349,7 @@ public class InitialInventoryAutoCollectListener implements DisposableBean {
         return executor;
     }
 
-    /** {@code droppedSince} is the device's first-drop time, or {@link #NOT_DROPPED}. */
-    private record Trigger(UUID tenantId, UUID deviceId, long droppedSince) {
+    private record Trigger(UUID tenantId, UUID deviceId, long ringPosition) {
     }
 
     private static final class WorkerThreads implements ThreadFactory {
