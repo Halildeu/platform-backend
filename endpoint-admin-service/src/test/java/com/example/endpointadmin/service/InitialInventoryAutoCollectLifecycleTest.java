@@ -231,10 +231,12 @@ class InitialInventoryAutoCollectLifecycleTest {
 
     @Test
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
-    void evaluationWaitsForAClaimHoldingTheCommandRowAndSeesItsFreshLease() throws Exception {
-        // A claim (or a result submission) holds the command row with the same
-        // PESSIMISTIC_WRITE lock the agent paths use. The evaluation must wait
-        // for it and then judge the committed state: a fresh lease is live.
+    void aClaimHoldingTheCommandRowIsNeitherWaitedOnNorExpiredNorDuplicated() throws Exception {
+        // A claim holds the command row with the PESSIMISTIC_WRITE lock the agent
+        // paths use. Cross-AI review R1: the evaluation must NOT wait on that row
+        // (waiting on it under the device lock is what formed the deadlock with
+        // the real claim query, which also locks the device row). It judges the
+        // committed state - still claimable, so it blocks - and writes nothing.
         EndpointDevice device = device();
         UUID command = command(device, SYSTEM, CommandStatus.DELIVERED, 2, 3);
         at(command, "locked_until", Duration.ofDays(-2));
@@ -257,12 +259,11 @@ class InitialInventoryAutoCollectLifecycleTest {
             assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
             Future<Optional<UUID>> evaluation = pool.submit(
                     () -> service.enqueueIfNeeded(device.getTenantId(), device.getId()));
-            Thread.sleep(300);
-            assertThat(evaluation.isDone()).as("evaluation must wait for the row lock").isFalse();
+            assertThat(evaluation.get(5, TimeUnit.SECONDS))
+                    .as("finishes while the claim still holds the row: no wait, so no lock cycle").isEmpty();
+            assertThat(claim.isDone()).as("the claim was still holding its lock").isFalse();
             release.countDown();
             claim.get(10, TimeUnit.SECONDS);
-
-            assertThat(evaluation.get(10, TimeUnit.SECONDS)).isEmpty();
         } finally {
             release.countDown();
             pool.shutdownNow();

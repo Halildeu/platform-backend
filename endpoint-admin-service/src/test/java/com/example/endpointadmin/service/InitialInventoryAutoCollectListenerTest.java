@@ -128,9 +128,10 @@ class InitialInventoryAutoCollectListenerTest {
     }
 
     @Test
-    void aFullQueueDropsTheTriggerInsteadOfRunningItOnTheHeartbeatThread() throws InterruptedException {
+    void aFullWorkerParksTheTriggerAndOnlyAFullAdmissionAreaDropsIt_neverOnTheHeartbeatThread()
+            throws InterruptedException {
         listener.destroy();
-        listener = listener(1, 1);
+        listener = listener(1, 1); // 1 running + 1 in the worker queue + 1 waiting in the admission area
         CountDownLatch release = new CountDownLatch(1);
         CountDownLatch busy = new CountDownLatch(1);
         Thread caller = Thread.currentThread();
@@ -142,28 +143,123 @@ class InitialInventoryAutoCollectListenerTest {
             return Optional.empty();
         });
         UUID running = UUID.randomUUID();
-        UUID waiting = UUID.randomUUID();
+        UUID queued = UUID.randomUUID();
+        UUID parked = UUID.randomUUID();
         UUID overflow = UUID.randomUUID();
 
         listener.onHeartbeatRecorded(heartbeat(running));
         assertThat(busy.await(10, TimeUnit.SECONDS)).isTrue();
-        listener.onHeartbeatRecorded(heartbeat(waiting));
+        listener.onHeartbeatRecorded(heartbeat(queued));
         long started = System.nanoTime();
+        listener.onHeartbeatRecorded(heartbeat(parked));
         listener.onHeartbeatRecorded(heartbeat(overflow));
         long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
 
         assertThat(tookMs).as("the heartbeat thread does not wait for the worker").isLessThan(200);
-        assertThat(listener.droppedTriggers()).isEqualTo(1);
+        assertThat(listener.waitingDevices()).as("the parked trigger waits, bounded").isEqualTo(1);
+        assertThat(listener.droppedTriggers()).as("only the trigger beyond the admission area").isEqualTo(1);
+        assertThat(listener.droppedDevicesRemembered()).isEqualTo(1);
         release.countDown();
         assertThat(listener.awaitIdle(IDLE)).isTrue();
-        assertThat(ranOn).containsOnlyKeys(running, waiting).doesNotContainValue(caller);
+        assertThat(ranOn).containsOnlyKeys(running, queued, parked).doesNotContainValue(caller);
         assertThat(logs.list).anySatisfy(event -> assertThat(event.getFormattedMessage())
                 .contains("dropped").contains(overflow.toString()));
 
-        // Recovery: the dropped device's next heartbeat is accepted again.
+        // Recovery: the dropped device's next heartbeat is admitted and it is forgotten as dropped.
         listener.onHeartbeatRecorded(heartbeat(overflow));
         assertThat(listener.awaitIdle(IDLE)).isTrue();
         verify(service).enqueueIfNeeded(TENANT, overflow);
+        assertThat(listener.droppedDevicesRemembered()).isZero();
+    }
+
+    @Test
+    void aPreviouslyDroppedDeviceTakesThePlaceOfAnOrdinaryWaiterInTheNextBurst() throws InterruptedException {
+        listener.destroy();
+        listener = listener(1, 1);
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> release =
+                new java.util.concurrent.atomic.AtomicReference<>(new CountDownLatch(1));
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> busy =
+                new java.util.concurrent.atomic.AtomicReference<>(new CountDownLatch(1));
+        UUID blocker = UUID.randomUUID();
+        when(service.enqueueIfNeeded(eq(TENANT), any())).thenAnswer(inv -> {
+            if (blocker.equals(inv.getArgument(1))) {
+                busy.get().countDown();
+                release.get().await(10, TimeUnit.SECONDS);
+            }
+            return Optional.empty();
+        });
+        UUID a = UUID.randomUUID();
+        UUID b = UUID.randomUUID();
+        UUID tail = UUID.randomUUID();
+
+        // Burst 1 in a fixed order: blocker runs, a queued, b waits, tail dropped.
+        listener.onHeartbeatRecorded(heartbeat(blocker));
+        assertThat(busy.get().await(10, TimeUnit.SECONDS)).isTrue();
+        listener.onHeartbeatRecorded(heartbeat(a));
+        listener.onHeartbeatRecorded(heartbeat(b));
+        listener.onHeartbeatRecorded(heartbeat(tail));
+        assertThat(listener.droppedTriggers()).isEqualTo(1);
+        release.get().countDown();
+        assertThat(listener.awaitIdle(IDLE)).isTrue();
+        verify(service, never()).enqueueIfNeeded(TENANT, tail);
+
+        // Burst 2, same order: the remembered tail device displaces the newest ordinary waiter.
+        release.set(new CountDownLatch(1));
+        busy.set(new CountDownLatch(1));
+        listener.onHeartbeatRecorded(heartbeat(blocker));
+        assertThat(busy.get().await(10, TimeUnit.SECONDS)).isTrue();
+        listener.onHeartbeatRecorded(heartbeat(a));
+        listener.onHeartbeatRecorded(heartbeat(b));
+        listener.onHeartbeatRecorded(heartbeat(tail));
+        release.get().countDown();
+        assertThat(listener.awaitIdle(IDLE)).isTrue();
+
+        verify(service).enqueueIfNeeded(TENANT, tail);
+        assertThat(listener.droppedDevicesRemembered()).as("b was displaced and is now remembered").isEqualTo(1);
+    }
+
+    @Test
+    void periodicBurstsAfterTheRecheckIntervalStillAdmitTheTailDevice() throws InterruptedException {
+        // Cross-AI review R2: bursts in the same order, each arriving AFTER the recheck
+        // interval, so the devices served before are eligible again and come first.
+        listener.destroy();
+        listener = new InitialInventoryAutoCollectListener(service,
+                InitialInventoryAutoCollectListener.newWorker(1, 1), Duration.ofMillis(50));
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> release =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<CountDownLatch> busy =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        UUID third = UUID.randomUUID();
+        UUID tail = UUID.randomUUID();
+        java.util.Map<UUID, java.util.concurrent.atomic.AtomicInteger> calls = new ConcurrentHashMap<>();
+        when(service.enqueueIfNeeded(eq(TENANT), any())).thenAnswer(inv -> {
+            UUID device = inv.getArgument(1);
+            calls.computeIfAbsent(device, k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+            if (device.equals(first)) {
+                busy.get().countDown();
+                release.get().await(10, TimeUnit.SECONDS);
+            }
+            return Optional.empty();
+        });
+        for (int round = 0; round < 6; round++) {
+            busy.set(new CountDownLatch(1));
+            release.set(new CountDownLatch(1));
+            listener.onHeartbeatRecorded(heartbeat(first));
+            assertThat(busy.get().await(10, TimeUnit.SECONDS)).isTrue();
+            listener.onHeartbeatRecorded(heartbeat(second));
+            listener.onHeartbeatRecorded(heartbeat(third));
+            listener.onHeartbeatRecorded(heartbeat(tail));
+            release.get().countDown();
+            assertThat(listener.awaitIdle(IDLE)).isTrue();
+            Thread.sleep(70);
+        }
+        // 4 devices, room for 3 per burst (running + queue + admission area): every device
+        // must be served, none may be shut out of every burst.
+        assertThat(calls.keySet()).containsExactlyInAnyOrder(first, second, third, tail);
+        assertThat(calls.get(tail).get()).as("the tail device is not starved").isPositive();
+        assertThat(listener.waitingDevices()).isZero();
     }
 
     @Test

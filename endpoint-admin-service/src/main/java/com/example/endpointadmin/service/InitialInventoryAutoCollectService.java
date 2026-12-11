@@ -52,8 +52,9 @@ import java.util.UUID;
  * command the claim query will never return again (lease gone and attempts
  * used up, or past its expiry) no longer blocks. If it was issued by this
  * service it is moved to the existing terminal {@code EXPIRED} state, with an
- * audit row, under the same row lock the claim and result paths take; operator
- * commands are never modified here.
+ * audit row, after locking and re-reading that one row (Cross-AI review R1:
+ * lock order device row, then only the rows written); operator commands are
+ * never modified here.
  *
  * <p>Retry: the n-th collect for a device waits {@code retryBase * 2^(n-1)},
  * capped at {@code retryMax}, after the previous one settled. "Settled" is a
@@ -76,6 +77,8 @@ public class InitialInventoryAutoCollectService {
     private static final String IDEMPOTENCY_PREFIX = "auto-initial-inventory:";
     private static final int DEFAULT_PRIORITY = 100;
     private static final int DEFAULT_MAX_ATTEMPTS = 3;
+    /** See {@link #expiredTooRecentlyToTouch}: claim duration plus instance clock skew, generously. */
+    static final Duration EXPIRY_WRITE_MARGIN = Duration.ofMinutes(1);
     private static final Set<CommandStatus> NOT_TERMINAL = EnumSet.of(
             CommandStatus.QUEUED,
             CommandStatus.DELIVERED,
@@ -150,20 +153,27 @@ public class InitialInventoryAutoCollectService {
             return Optional.empty();
         }
 
-        // Row-locked (PESSIMISTIC_WRITE, like claimNext and submitResult): a
-        // claim or a result that holds a row is waited for and its committed
-        // state is what gets judged below. Lock order is device row, then
-        // command rows — the same order as the admin and decommission paths;
-        // the agent paths take command rows only.
+        // Read WITHOUT row locks (Cross-AI review R1). The claim query joins the
+        // device row and its FOR NO KEY UPDATE also locks that row (command, then
+        // device), so locking command rows here, under the device lock, inverted
+        // the order and deadlocked. The device lock already makes this
+        // check-then-create atomic; the only command rows written below are this
+        // service's own commands that the claim query can never return, and each
+        // is locked on its own (no join) and re-read just before the write.
         List<EndpointCommand> collects = commandRepository
                 .findByDevice_IdAndCommandTypeOrderByIssuedAtDesc(deviceId, CommandType.COLLECT_INVENTORY);
         Instant now = Instant.now(clock);
-        if (collects.stream().anyMatch(command -> isStillDeliverable(command, now))) {
+        if (collects.stream().anyMatch(command -> isStillDeliverable(command, now)
+                || expiredTooRecentlyToTouch(command, now))) {
             return Optional.empty();
         }
         int attempt = collects.size();
         Instant lastSettled = attempt > 0 ? settledAt(collects.get(0), now) : null;
-        expireUndeliverableSystemCommands(tenantId, device, collects, now);
+        if (!expireUndeliverableSystemCommands(tenantId, device, collects, now)) {
+            // A result or a claim changed one of them meanwhile: judge it again
+            // on the next heartbeat instead of acting on a stale picture.
+            return Optional.empty();
+        }
         if (attempt > 0 && now.isBefore(lastSettled.plus(backoff(attempt)))) {
             return Optional.empty();
         }
@@ -241,22 +251,44 @@ public class InitialInventoryAutoCollectService {
     }
 
     /**
+     * A system command past its {@code expiresAt} only moments ago is left alone
+     * for one more round: a claim that started a moment earlier (or on an
+     * instance whose clock is slightly behind) may still hold it as a candidate,
+     * and writing it now could wait on that claim's lock. Past the margin the
+     * claim query cannot return it any more.
+     */
+    static boolean expiredTooRecentlyToTouch(EndpointCommand command, Instant now) {
+        return SYSTEM_SUBJECT.equals(command.getIssuedBySubject())
+                && NOT_TERMINAL.contains(command.getStatus())
+                && command.getExpiresAt() != null
+                && !command.getExpiresAt().isAfter(now)
+                && command.getExpiresAt().isAfter(now.minus(EXPIRY_WRITE_MARGIN));
+    }
+
+    /**
      * Moves this service's own commands that can no longer be delivered to the
-     * existing terminal {@code EXPIRED} state, one audit row each. The rows are
-     * already locked by the collect query, so a concurrent claim or result
-     * submission is serialised with this; a late result for an expired command
-     * is rejected by {@code validateResultSubmission} like any terminal one.
+     * existing terminal {@code EXPIRED} state, one audit row each. Each row is
+     * locked on its own (no join, so no device row) and re-read first; the
+     * claim query never returns such a row, so this never waits on a claim. A
+     * concurrent result submission is waited for and wins: if the fresh row is
+     * no longer an undeliverable non-terminal command, nothing more is done and
+     * {@code false} is returned. A late result for an expired command is
+     * rejected by {@code validateResultSubmission} like any terminal one.
      * Operator-issued commands are left exactly as they are.
      */
-    private void expireUndeliverableSystemCommands(UUID tenantId,
-                                                   EndpointDevice device,
-                                                   List<EndpointCommand> collects,
-                                                   Instant now) {
+    private boolean expireUndeliverableSystemCommands(UUID tenantId,
+                                                      EndpointDevice device,
+                                                      List<EndpointCommand> collects,
+                                                      Instant now) {
         for (EndpointCommand command : collects) {
             if (!NOT_TERMINAL.contains(command.getStatus())
                     || isStillDeliverable(command, now)
                     || !SYSTEM_SUBJECT.equals(command.getIssuedBySubject())) {
                 continue;
+            }
+            commandRepository.lockAndRefresh(command);
+            if (!NOT_TERMINAL.contains(command.getStatus()) || isStillDeliverable(command, now)) {
+                return false;
             }
             String previousStatus = command.getStatus().name();
             Map<String, Object> metadata = new LinkedHashMap<>();
@@ -280,6 +312,7 @@ public class InitialInventoryAutoCollectService {
                     Map.of("status", previousStatus),
                     Map.of("status", CommandStatus.EXPIRED.name()));
         }
+        return true;
     }
 
     private static String undeliverableReason(EndpointCommand command, Instant now) {

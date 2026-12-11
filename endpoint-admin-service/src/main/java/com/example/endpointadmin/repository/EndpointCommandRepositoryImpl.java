@@ -2,6 +2,7 @@ package com.example.endpointadmin.repository;
 
 import com.example.endpointadmin.model.EndpointCommand;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import jakarta.persistence.PersistenceContext;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,6 +17,11 @@ public class EndpointCommandRepositoryImpl implements EndpointCommandRepositoryC
 
     @Value("${spring.jpa.properties.hibernate.default_schema:endpoint_admin_service}")
     private String schema;
+
+    @Override
+    public void lockAndRefresh(EndpointCommand command) {
+        entityManager.refresh(command, LockModeType.PESSIMISTIC_WRITE);
+    }
 
     @Override
     @Transactional

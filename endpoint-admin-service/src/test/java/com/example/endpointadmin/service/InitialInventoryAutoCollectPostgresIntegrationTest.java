@@ -84,6 +84,8 @@ class InitialInventoryAutoCollectPostgresIntegrationTest {
     @Autowired private EndpointHeartbeatService heartbeatService;
     @Autowired private InitialInventoryAutoCollectService autoCollectService;
     @Autowired private InitialInventoryAutoCollectListener autoCollectListener;
+    @Autowired private com.example.endpointadmin.repository.EndpointCommandRepository commandRepository;
+    @Autowired private org.springframework.transaction.PlatformTransactionManager transactionManager;
     @Autowired private JdbcTemplate jdbc;
 
     @Test
@@ -249,6 +251,105 @@ class InitialInventoryAutoCollectPostgresIntegrationTest {
 
         heartbeat(deviceId, COLLECT_CAPABLE);
 
+        assertThat(collects(deviceId)).hasSize(1);
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void theAutoCheckAndTheRealClaimQueryNeverDeadlock() throws Exception {
+        // Cross-AI review R1 (PostgreSQL, real SQL): the claim query joins the device
+        // row and its FOR NO KEY UPDATE locks it too. The auto check holds the device
+        // lock; it must not then wait on a command row the claim holds. A gate pauses
+        // the auto check right after it took the device lock until the claim is
+        // provably blocked on that device row.
+        UUID deviceId = seedDevice();
+        heartbeat(deviceId, COLLECT_CAPABLE); // one QUEUED collect the claim can take
+        CountDownLatch deviceLocked = new CountDownLatch(1);
+        CountDownLatch go = new CountDownLatch(1);
+        org.aopalliance.intercept.MethodInterceptor gate = invocation -> {
+            if (invocation.getMethod().getName().equals("findByDevice_IdAndCommandTypeOrderByIssuedAtDesc")) {
+                deviceLocked.countDown();
+                go.await(10, TimeUnit.SECONDS);
+            }
+            return invocation.proceed();
+        };
+        ((org.springframework.aop.framework.Advised) commandRepository).addAdvice(0, gate);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<Optional<UUID>> auto = pool.submit(() -> autoCollectService.enqueueIfNeeded(TENANT, deviceId));
+            assertThat(deviceLocked.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<Integer> claim = pool.submit(() -> new org.springframework.transaction.support.TransactionTemplate(
+                    transactionManager).execute(tx -> {
+                        jdbc.execute("SET LOCAL application_name = 'cm040_r1_claim'");
+                        return commandRepository.findClaimCandidatesForDevice(deviceId,
+                                com.example.endpointadmin.model.DeviceStatus.ONLINE,
+                                com.example.endpointadmin.model.CommandStatus.QUEUED,
+                                com.example.endpointadmin.model.CommandStatus.DELIVERED, Instant.now(),
+                                org.springframework.data.domain.PageRequest.of(0, 10)).size();
+                    }));
+            boolean claimBlocked = false;
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!claimBlocked && System.nanoTime() < until) {
+                claimBlocked = Boolean.TRUE.equals(jdbc.queryForObject(
+                        "SELECT count(*) > 0 FROM pg_stat_activity "
+                                + "WHERE application_name = 'cm040_r1_claim' AND wait_event_type = 'Lock'",
+                        Boolean.class));
+                Thread.sleep(10);
+            }
+            assertThat(claimBlocked).as("the claim really waits on the device row the auto check holds").isTrue();
+            go.countDown();
+
+            assertThat(auto.get(20, TimeUnit.SECONDS)).as("the QUEUED collect still blocks a new one").isEmpty();
+            assertThat(claim.get(20, TimeUnit.SECONDS)).as("the claim completes, no 40P01").isEqualTo(1);
+        } finally {
+            go.countDown();
+            ((org.springframework.aop.framework.Advised) commandRepository).removeAdvice(gate);
+            pool.shutdownNow();
+        }
+        assertThat(collects(deviceId)).hasSize(1);
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void aResultLandingWhileTheAutoCheckExpiresTheCommandWins() throws Exception {
+        // R1: the only command row the auto check locks is the one it is about to
+        // expire. A result submission holding that row is waited for, and wins.
+        UUID deviceId = seedDevice();
+        heartbeat(deviceId, COLLECT_CAPABLE);
+        UUID first = (UUID) collects(deviceId).get(0).get("id");
+        Timestamp leaseEnd = Timestamp.from(Instant.now().minus(Duration.ofHours(1)));
+        jdbc.update("UPDATE endpoint_commands SET status = 'DELIVERED', attempt_count = 3, max_attempts = 3, "
+                + "locked_by = 'claim-x', locked_until = ?, updated_at = ? WHERE id = ?", leaseEnd, leaseEnd, first);
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> result = pool.submit(() -> new org.springframework.transaction.support.TransactionTemplate(
+                    transactionManager).executeWithoutResult(tx -> {
+                        commandRepository.findByIdAndDeviceIdForUpdate(first, deviceId).orElseThrow();
+                        jdbc.update("UPDATE endpoint_commands SET status = 'SUCCEEDED', locked_by = NULL, "
+                                + "locked_until = NULL, updated_at = now() WHERE id = ?", first);
+                        locked.countDown();
+                        try {
+                            release.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }));
+            assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<Optional<UUID>> auto = pool.submit(() -> autoCollectService.enqueueIfNeeded(TENANT, deviceId));
+            Thread.sleep(300);
+            release.countDown();
+            result.get(20, TimeUnit.SECONDS);
+            assertThat(auto.get(20, TimeUnit.SECONDS)).as("re-read after the wait: nothing to expire or queue").isEmpty();
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+        assertThat(jdbc.queryForObject("SELECT status FROM endpoint_commands WHERE id = ?", String.class, first))
+                .isEqualTo("SUCCEEDED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM endpoint_audit_events WHERE command_id = ? "
+                + "AND action = 'AUTO_INITIAL_INVENTORY_EXPIRED'", Integer.class, first)).isZero();
         assertThat(collects(deviceId)).hasSize(1);
     }
 
