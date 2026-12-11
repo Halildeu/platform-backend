@@ -102,15 +102,7 @@ public class EndpointHeartbeatService {
     }
 
     private static boolean advertises(Object capabilities, CommandType capability) {
-        if (!(capabilities instanceof List<?> list)) {
-            return false;
-        }
-        for (Object item : list) {
-            if (item != null && capability.name().equalsIgnoreCase(String.valueOf(item))) {
-                return true;
-            }
-        }
-        return false;
+        return HeartbeatCapabilities.advertises(capabilities, capability);
     }
 
     private UUID resolveDeviceId(DeviceCredentialResult principal) {

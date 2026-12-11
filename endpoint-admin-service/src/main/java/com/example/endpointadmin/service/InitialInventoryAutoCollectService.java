@@ -132,6 +132,22 @@ public class InitialInventoryAutoCollectService {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public Optional<UUID> enqueueIfNeeded(UUID tenantId, UUID deviceId) {
+        return enqueue(tenantId, deviceId);
+    }
+
+    /**
+     * Sweeper path (ADR rev 4): the same decision inside the caller's
+     * transaction. The caller ({@link InitialInventorySweepEvaluator}) has
+     * already taken the device row lock — the same first lock as here — and
+     * re-checked eligibility from the latest heartbeat under it, and owns the
+     * transaction's timeouts.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Optional<UUID> enqueueInCallerTransaction(UUID tenantId, UUID deviceId) {
+        return enqueue(tenantId, deviceId);
+    }
+
+    private Optional<UUID> enqueue(UUID tenantId, UUID deviceId) {
         if (!enabled || tenantId == null || deviceId == null) {
             return Optional.empty();
         }

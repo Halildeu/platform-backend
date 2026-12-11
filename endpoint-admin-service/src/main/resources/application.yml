@@ -84,6 +84,20 @@ endpoint-admin:
       queue-capacity: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_QUEUE_CAPACITY:500}
       # A device checked within this interval is not checked again (fairness under load; PT0S = off).
       recheck-interval: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_RECHECK_INTERVAL:PT1M}
+      # Cross-AI review R2 / ADR rev 4: the persistent sweeper (V84 checkpoint) is the
+      # progress guarantee; the heartbeat listener above is only the fast path.
+      sweeper-enabled: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_ENABLED:true}
+      sweeper-tick: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_TICK:PT15S}
+      sweeper-period: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_PERIOD:PT60S}
+      sweeper-window: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_WINDOW:1000}
+      sweeper-max-attempts: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_MAX_ATTEMPTS:100}
+      sweeper-evaluation-budget: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_EVALUATION_BUDGET:PT20S}
+      sweeper-lease: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_LEASE:PT120S}
+      sweeper-evaluation-timeout: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_EVALUATION_TIMEOUT:PT10S}
+      sweeper-lock-timeout: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_LOCK_TIMEOUT:PT5S}
+      sweeper-window-timeout: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_WINDOW_TIMEOUT:PT10S}
+      sweeper-statement-timeout: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_SWEEPER_STATEMENT_TIMEOUT:PT2S}
+      heartbeat-clock-skew: ${ENDPOINT_ADMIN_AUTO_INITIAL_INVENTORY_HEARTBEAT_CLOCK_SKEW:PT30S}
   rollout-failure:
     github-escalation:
       # #527 §9.4 live issue POST. Disabled by default: the GET preview remains
