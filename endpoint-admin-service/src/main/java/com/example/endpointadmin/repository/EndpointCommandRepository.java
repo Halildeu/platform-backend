@@ -28,6 +28,16 @@ public interface EndpointCommandRepository extends JpaRepository<EndpointCommand
 
     List<EndpointCommand> findByTenantIdAndDevice_IdOrderByIssuedAtDesc(UUID tenantId, UUID deviceId);
 
+    /**
+     * platform-backend#1206 — every command of one type for a device, newest first.
+     * Deliberately NOT row-locked (Cross-AI review R1): the claim query joins the
+     * device row, so locking these rows under the device lock inverted the lock
+     * order and deadlocked. The caller holds the device lock and locks only the
+     * rows it writes ({@link EndpointCommandRepositoryCustom#lockAndRefresh}).
+     */
+    List<EndpointCommand> findByDevice_IdAndCommandTypeOrderByIssuedAtDesc(UUID deviceId,
+                                                                        CommandType commandType);
+
     List<EndpointCommand> findByTenantIdOrderByIssuedAtDesc(UUID tenantId);
 
     long countByTenantIdAndCommandTypeAndStatusInAndLockedUntilAfter(UUID tenantId,

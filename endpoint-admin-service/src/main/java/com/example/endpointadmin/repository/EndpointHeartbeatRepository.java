@@ -33,6 +33,14 @@ public interface EndpointHeartbeatRepository extends JpaRepository<EndpointHeart
         findFirstByDevice_IdOrderByReceivedAtDesc(UUID deviceId);
 
     /**
+     * platform-backend#1206 — the same "latest heartbeat" with a deterministic
+     * tie-break on equal {@code receivedAt} ({@code id DESC}), matching the
+     * initial-inventory sweeper's window query (Cross-AI design review D2).
+     */
+    Optional<EndpointHeartbeat>
+        findFirstByDevice_IdOrderByReceivedAtDescIdDesc(UUID deviceId);
+
+    /**
      * #527 slice-2b — heartbeat-stale auto-ingest source query. Returns only the
      * latest heartbeat row per device, and only when that latest row is older
      * than the stale cutoff. This deliberately does not use
