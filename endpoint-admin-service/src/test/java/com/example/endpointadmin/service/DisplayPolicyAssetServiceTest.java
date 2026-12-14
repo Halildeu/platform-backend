@@ -66,9 +66,12 @@ class DisplayPolicyAssetServiceTest {
         return out;
     }
 
+    @Mock private EndpointAuditService auditService;
+    @Mock private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
     private DisplayPolicyAssetService service(boolean enabled) {
         return new DisplayPolicyAssetService(assetRepository, policyRepository, deviceRepository,
-                Clock.fixed(NOW, ZoneOffset.UTC), enabled);
+                Clock.fixed(NOW, ZoneOffset.UTC), enabled, auditService, transactionManager);
     }
 
     @BeforeEach

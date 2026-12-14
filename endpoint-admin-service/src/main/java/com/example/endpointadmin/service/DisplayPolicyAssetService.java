@@ -15,8 +15,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.security.MessageDigest;
@@ -24,7 +26,9 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -57,6 +61,10 @@ public class DisplayPolicyAssetService {
 
     private static final Pattern SHA256 = Pattern.compile("^[0-9a-f]{64}$");
 
+    /** Audit trail of a stored image (#1203): who, which tenant, when, which image — never the bytes. */
+    static final String EVENT_ASSET_UPLOADED = "ENDPOINT_DISPLAY_POLICY_ASSET_UPLOADED";
+    static final String ACTION_ASSET_UPLOAD = "UPLOAD_ENDPOINT_DISPLAY_POLICY_ASSET";
+
     private static final byte[] PNG_MAGIC = {(byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     private static final byte[] JPEG_MAGIC = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF};
     private static final byte[] BMP_MAGIC = {'B', 'M'};
@@ -66,18 +74,26 @@ public class DisplayPolicyAssetService {
     private final EndpointDeviceRepository deviceRepository;
     private final Clock clock;
     private final boolean featureEnabled;
+    private final EndpointAuditService auditService;
+    private final TransactionTemplate storeAndAudit;
 
     public DisplayPolicyAssetService(EndpointDisplayPolicyAssetRepository assetRepository,
                                      EndpointDisplayPolicyRepository policyRepository,
                                      EndpointDeviceRepository deviceRepository,
                                      Clock clock,
                                      @Value("${endpoint-admin.display-policy.enabled:false}")
-                                             boolean featureEnabled) {
+                                             boolean featureEnabled,
+                                     EndpointAuditService auditService,
+                                     PlatformTransactionManager transactionManager) {
         this.assetRepository = assetRepository;
         this.policyRepository = policyRepository;
         this.deviceRepository = deviceRepository;
         this.clock = clock;
         this.featureEnabled = featureEnabled;
+        this.auditService = auditService;
+        // The image row and its audit row commit together or not at all.
+        this.storeAndAudit = new TransactionTemplate(transactionManager);
+        this.storeAndAudit.setPropagationBehavior(TransactionTemplate.PROPAGATION_REQUIRES_NEW);
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -131,10 +147,19 @@ public class DisplayPolicyAssetService {
      * <p>Must run outside any transaction ({@link #upload} suspends one).
      * PostgreSQL aborts a transaction on a unique violation, so a re-read that
      * shared the failed insert's transaction could never see the winner.
+     *
+     * <p>The insert and its audit row share ONE short transaction: a failed audit
+     * rolls the image back, and a lost race rolls both back before the re-read, so
+     * only an upload that actually stored a new image is audited.
      */
     private AdminDisplayPolicyAssetResponse insertOrReuse(EndpointDisplayPolicyAsset asset) {
         try {
-            assetRepository.saveAndFlush(asset);
+            storeAndAudit.executeWithoutResult(status -> {
+                assetRepository.saveAndFlush(asset);
+                auditService.record(asset.getTenantId(), null, null, EVENT_ASSET_UPLOADED, ACTION_ASSET_UPLOAD,
+                        asset.getCreatedBySubject(), asset.getId().toString(), auditMetadata(asset), null,
+                        auditMetadata(asset));
+            });
         } catch (DataIntegrityViolationException race) {
             return assetRepository.findByTenantIdAndSha256(asset.getTenantId(), asset.getSha256())
                     .map(a -> AdminDisplayPolicyAssetResponse.of(a, false))
@@ -144,6 +169,16 @@ public class DisplayPolicyAssetService {
                 asset.getSha256().substring(0, 12), asset.getContentType(), asset.getSizeBytes(),
                 asset.getCreatedBySubject());
         return AdminDisplayPolicyAssetResponse.of(asset, true);
+    }
+
+    /** A reference to the stored image — never its bytes. */
+    private static Map<String, Object> auditMetadata(EndpointDisplayPolicyAsset asset) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("assetId", asset.getId().toString());
+        m.put("sha256", asset.getSha256());
+        m.put("contentType", asset.getContentType());
+        m.put("sizeBytes", asset.getSizeBytes());
+        return m;
     }
 
     // ─────────────────────────────────────────────────────────────
