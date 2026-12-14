@@ -3,6 +3,10 @@ package com.example.endpointadmin.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -77,10 +81,31 @@ class DisplayPolicyAssetServiceTest {
     @BeforeEach
     void setUp() {
         service = service(true);
+        // Behave like JPA: persisting a new asset assigns its id (@PrePersist).
+        when(assetRepository.saveAndFlush(any())).thenAnswer(inv -> {
+            EndpointDisplayPolicyAsset a = inv.getArgument(0);
+            if (org.springframework.test.util.ReflectionTestUtils.getField(a, "id") == null) {
+                org.springframework.test.util.ReflectionTestUtils.setField(a, "id", java.util.UUID.randomUUID());
+            }
+            return a;
+        });
         when(assetRepository.findByTenantIdAndSha256(any(), any())).thenReturn(Optional.empty());
     }
 
     // ── upload ───────────────────────────────────────────────────────────────
+
+    @Test
+    void aStoredUploadIsAuditedWithAReferenceNeverTheBytes() {
+        AdminDisplayPolicyAssetResponse res = service.upload(admin, PNG, "image/png");
+
+        assertThat(res.created()).isTrue();
+        verify(auditService).record(eq(admin.tenantId()), isNull(), isNull(),
+                eq(DisplayPolicyAssetService.EVENT_ASSET_UPLOADED), eq(DisplayPolicyAssetService.ACTION_ASSET_UPLOAD),
+                eq(admin.subject().trim()), anyString(),
+                argThat(m -> m.get("sha256").equals(res.assetSha256()) && m.get("assetId") != null
+                        && m.values().stream().noneMatch(v -> v instanceof byte[])),
+                isNull(), any());
+    }
 
     @Test
     void uploadStoresAPngUnderItsServerComputedHash() {
