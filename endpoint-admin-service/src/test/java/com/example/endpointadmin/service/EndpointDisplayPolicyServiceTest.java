@@ -440,6 +440,60 @@ class EndpointDisplayPolicyServiceTest {
                 .requireManagedAsset(any(), any(), any());
     }
 
+    // ── CM041-R2-F1: a padded managed ref never reaches a proposal ──────────────
+
+    private static SetDisplayPolicyRequest paddedManagedRequest(String sha, String type) {
+        return new SetDisplayPolicyRequest(DisplayPolicyOperation.ENFORCE, "corporate wallpaper", null,
+                new SetDisplayPolicyRequest.Wallpaper(true, "FILL", true,
+                        " asset:sha256:" + ASSET_SHA, sha, type));
+    }
+
+    @Test
+    void paddedManagedRef_withValidMetadata_isRefusedWithNoProposalOrAudit() {
+        // Agent cannot download: before the fix this was proposed as a "local path".
+        advertise("SET_DISPLAY_POLICY");
+
+        assertThatThrownBy(() -> service.enforce(context, DEVICE_ID, paddedManagedRequest(ASSET_SHA, "image/png")))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getStatusCode().value()).isEqualTo(400));
+        verify(revisionRepository, never()).saveAndFlush(any());
+        verify(commandRepository, never()).saveAndFlush(any());
+        verify(auditService, never()).record(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void paddedManagedRef_withoutMetadata_isRefusedWithNoProposalOrAudit() {
+        advertise("SET_DISPLAY_POLICY", "SET_DISPLAY_POLICY_MANAGED_ASSET");
+
+        assertThatThrownBy(() -> service.enforce(context, DEVICE_ID, paddedManagedRequest(null, null)))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getStatusCode().value()).isEqualTo(400));
+        verify(commandRepository, never()).saveAndFlush(any());
+        verify(auditService, never()).record(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void acceptedRefs_areStoredWithTheClassificationTheyWereValidatedWith() {
+        // Managed (canonical): checked as managed AND stored as managed.
+        advertise("SET_DISPLAY_POLICY", "SET_DISPLAY_POLICY_MANAGED_ASSET");
+        service.enforce(context, DEVICE_ID, managedWallpaperRequest());
+        org.mockito.ArgumentCaptor<EndpointDisplayPolicyRevision> rev =
+                org.mockito.ArgumentCaptor.forClass(EndpointDisplayPolicyRevision.class);
+        verify(revisionRepository).saveAndFlush(rev.capture());
+        assertThat(rev.getValue().getWallpaperAssetRef()).isEqualTo("asset:sha256:" + ASSET_SHA);
+        verify(assetService).requireManagedAsset(TENANT, ASSET_SHA, "image/png");
+
+        // Padded local path: stays local, no asset lookup, trimmed as before.
+        org.mockito.Mockito.clearInvocations(revisionRepository, assetService);
+        advertise("SET_DISPLAY_POLICY");
+        service.enforce(context, DEVICE_ID, new SetDisplayPolicyRequest(DisplayPolicyOperation.ENFORCE,
+                "local", null, new SetDisplayPolicyRequest.Wallpaper(true, "FILL", true,
+                        "  C:\\Wallpapers\\corp.png  ", null, null)));
+        verify(revisionRepository).saveAndFlush(rev.capture());
+        assertThat(rev.getValue().getWallpaperAssetRef()).isEqualTo("C:\\Wallpapers\\corp.png");
+        verify(assetService, never()).requireManagedAsset(any(), any(), any());
+    }
+
     private static SetDisplayPolicyRequest enforceRequest() {
         return new SetDisplayPolicyRequest(
                 DisplayPolicyOperation.ENFORCE,

@@ -276,4 +276,61 @@ class DisplayPolicyValidatorTest {
         org.assertj.core.api.Assertions.assertThat(
                 DisplayPolicyValidator.isManagedAssetRef(MANAGED_REF)).isTrue();
     }
+
+    // ---- CM041-R2-F1: the ref is classified as it will be stored ----
+    // The service stores the trimmed ref, so a managed ref with surrounding
+    // whitespace must be classified as managed and refused (the managed form is
+    // exact) — never accepted as a "local path" that turns managed once trimmed.
+
+    @Test
+    void aManagedRefWithLeadingWhitespaceIsRefusedEvenWithValidMetadata() {
+        for (String padded : new String[] {" " + MANAGED_REF, "\t" + MANAGED_REF, " " + MANAGED_REF + " "}) {
+            assertThatThrownBy(() -> DisplayPolicyValidator.validate(
+                    enforce(null, managed(padded, MANAGED_SHA, "image/png"))))
+                    .as("[" + padded + "]").isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("whitespace");
+        }
+    }
+
+    @Test
+    void aManagedRefWithLeadingWhitespaceAndNoMetadataIsRefused() {
+        assertThatThrownBy(() -> DisplayPolicyValidator.validate(
+                enforce(null, managed(" " + MANAGED_REF, null, null))))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void aManagedRefWithTrailingWhitespaceStaysRefused() {
+        assertThatThrownBy(() -> DisplayPolicyValidator.validate(
+                enforce(null, managed(MANAGED_REF + " ", MANAGED_SHA, "image/png"))))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void classificationMatchesTheStoredTrimmedValue() {
+        org.assertj.core.api.Assertions.assertThat(
+                DisplayPolicyValidator.isManagedAssetRef(" " + MANAGED_REF)).isTrue();
+        org.assertj.core.api.Assertions.assertThat(
+                DisplayPolicyValidator.isManagedAssetRef(" C:\\Wallpapers\\corp.png ")).isFalse();
+        org.assertj.core.api.Assertions.assertThat(DisplayPolicyValidator.isManagedAssetRef(null)).isFalse();
+        org.assertj.core.api.Assertions.assertThat(DisplayPolicyValidator.isManagedAssetRef("   ")).isFalse();
+    }
+
+    @Test
+    void aLocalPathWithSurroundingWhitespaceIsStillAccepted() {
+        // Pre-existing contract: a local path is trimmed when stored; unchanged.
+        assertThatCode(() -> DisplayPolicyValidator.validate(enforce(null,
+                new Wallpaper(true, "FILL", true, "  C:\\Wallpapers\\corp.png  ", null, null))))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void aNullOrBlankRefKeepsItsExistingOutcome() {
+        assertThatThrownBy(() -> DisplayPolicyValidator.validate(
+                enforce(null, new Wallpaper(true, "FILL", true, null, null, null))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("required");
+        assertThatThrownBy(() -> DisplayPolicyValidator.validate(
+                enforce(null, new Wallpaper(true, "FILL", true, "   ", null, null))))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

@@ -202,9 +202,13 @@ public final class DisplayPolicyValidator {
     /**
      * True when {@code assetRef} points at a managed (uploaded) asset rather than
      * a path already on the endpoint (platform-backend#1203).
+     *
+     * <p>Classified on the trimmed value, because that is what the service stores
+     * and sends to the agent: a ref that only becomes managed once trimmed must be
+     * treated (and validated) as managed, not as a local path.
      */
     public static boolean isManagedAssetRef(String assetRef) {
-        return assetRef != null && assetRef.startsWith(MANAGED_REF_PREFIX);
+        return assetRef != null && assetRef.trim().startsWith(MANAGED_REF_PREFIX);
     }
 
     /**
@@ -216,6 +220,10 @@ public final class DisplayPolicyValidator {
      * correct image or trust the wrong one.
      */
     private static void validateManagedRef(SetDisplayPolicyRequest.Wallpaper w) {
+        if (!w.assetRef().equals(w.assetRef().trim())) {
+            throw new IllegalArgumentException(
+                    "wallpaper.assetRef for an uploaded asset must not have leading or trailing whitespace.");
+        }
         String hex = w.assetRef().substring(MANAGED_REF_PREFIX.length());
         if (!SHA256.matcher(hex).matches()) {
             throw new IllegalArgumentException(
