@@ -84,7 +84,7 @@ class DisplayPolicyAssetServiceTest {
         // Behave like JPA: persisting a new asset assigns its id (@PrePersist).
         when(assetRepository.saveAndFlush(any())).thenAnswer(inv -> {
             EndpointDisplayPolicyAsset a = inv.getArgument(0);
-            if (org.springframework.test.util.ReflectionTestUtils.getField(a, "id") == null) {
+            if (a != null && org.springframework.test.util.ReflectionTestUtils.getField(a, "id") == null) {
                 org.springframework.test.util.ReflectionTestUtils.setField(a, "id", java.util.UUID.randomUUID());
             }
             return a;
