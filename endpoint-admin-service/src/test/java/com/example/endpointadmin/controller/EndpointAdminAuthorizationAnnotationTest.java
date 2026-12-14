@@ -200,6 +200,21 @@ class EndpointAdminAuthorizationAnnotationTest {
         }
     }
 
+    @Test
+    void displayPolicyAssetControllerWritesRequireManagerRelation() {
+        // #1203: uploading a wallpaper stores an immutable, undeletable image for the
+        // tenant, so every write route on this controller must stay MANAGER-only.
+        int writes = 0;
+        for (Method method : AdminDisplayPolicyAssetController.class.getDeclaredMethods()) {
+            if (method.isAnnotationPresent(PostMapping.class)) {
+                assertMethodRequires(method, EndpointAdminAuthz.MANAGER);
+                writes++;
+            }
+        }
+        assertThat(writes).as("upload route present").isPositive();
+        assertMethodRequires(AdminDisplayPolicyAssetController.class, "upload", EndpointAdminAuthz.MANAGER);
+    }
+
     private void assertClassRequires(Class<?> controllerClass, String relation) {
         RequireModule annotation = controllerClass.getAnnotation(RequireModule.class);
         assertThat(annotation).isNotNull();
