@@ -69,7 +69,11 @@ public class EndpointDeviceService {
         device.setMachineFingerprint(request.machineFingerprint());
         device.setDomainName(request.domainName());
         device.setStatus(DeviceStatus.ONLINE);
-        device.setLastSeenAt(now);
+        // gitops#2802 F1: `now` was read before the device row; a poll may have recorded a
+        // newer contact in between, so never move lastSeenAt backwards.
+        if (device.getLastSeenAt() == null || now.isAfter(device.getLastSeenAt())) {
+            device.setLastSeenAt(now);
+        }
         if (device.getEnrolledAt() == null) {
             device.setEnrolledAt(now);
         }

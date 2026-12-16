@@ -157,6 +157,47 @@ class MachineCertAutoEnrollServiceTest {
     }
 
     @Test
+    void lifecycleAuthenticationRejectsACertBoundToAnotherTenantsDevice() {
+        // gitops#2802 F3: device_id is a single-column FK, so a corrupt/raced row can pair a tenant-A cert
+        // with a tenant-B device. The request tenant matches the cert, but the bound device must too.
+        X509Certificate cert = TestX509Certs.validClientCert(UUID.randomUUID());
+        var enrolled = service.autoEnroll(cert, TENANT_A, sampleRequest("fp-life-bound"));
+        var device = deviceRepository.findById(enrolled.body().deviceId()).orElseThrow();
+        device.setTenantId(TENANT_B);
+        device.setOrgId(TENANT_B);
+        deviceRepository.saveAndFlush(device);
+
+        assertThatThrownBy(() -> service.authenticateLifecycle(cert, TENANT_A))
+                .isInstanceOf(ResponseStatusException.class)
+                .satisfies(e -> assertThat(((ResponseStatusException) e).getStatusCode())
+                        .isEqualTo(HttpStatus.FORBIDDEN))
+                .hasMessageContaining("TENANT_BOUNDARY");
+    }
+
+    @Test
+    void autoEnrollRejectsACertBoundToAnotherTenantsDevice_activeOrDecommissioned_alike() {
+        // gitops#2802 F3: the already-enrolled branch of autoEnroll must apply the same device-tenant check
+        // as authenticateLifecycle, before revealing the device's state or id: one 403 for both states.
+        for (DeviceStatus bound : new DeviceStatus[]{DeviceStatus.ONLINE, DeviceStatus.DECOMMISSIONED}) {
+            X509Certificate cert = TestX509Certs.validClientCert(UUID.randomUUID());
+            var enrolled = service.autoEnroll(cert, TENANT_A, sampleRequest("fp-auto-bound-" + bound));
+            var device = deviceRepository.findById(enrolled.body().deviceId()).orElseThrow();
+            device.setTenantId(TENANT_B);
+            device.setOrgId(TENANT_B);
+            device.setHostname("DESKTOP-BOUND-" + bound);   // keep (tenant, hostname) unique across iterations
+            device.setStatus(bound);
+            deviceRepository.saveAndFlush(device);
+
+            assertThatThrownBy(() -> service.autoEnroll(cert, TENANT_A, sampleRequest("fp-auto-bound-" + bound)))
+                    .as("bound device %s", bound)
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(e -> assertThat(((ResponseStatusException) e).getStatusCode())
+                            .isEqualTo(HttpStatus.FORBIDDEN))
+                    .hasMessageContaining("TENANT_BOUNDARY");
+        }
+    }
+
+    @Test
     void lifecycleAuthenticationRejectsUnenrolledMachineCert() {
         X509Certificate cert = TestX509Certs.validClientCert(UUID.randomUUID());
 
@@ -439,6 +480,33 @@ class MachineCertAutoEnrollServiceTest {
         assertThat(failed)
                 .as("FINGERPRINT_CONFLICT failure must persist a FAILED audit row")
                 .isEqualTo(1);
+    }
+
+    @Test
+    void fingerprintConflictAuditNeverNamesAnotherTenantsDevice() {
+        // gitops#2802 tenant boundary: an active tenant-A cert whose bound device moved to tenant B must not
+        // leak that device's id into tenant A's FINGERPRINT_CONFLICT audit; the conflict is still refused.
+        var foreign = service.autoEnroll(TestX509Certs.validClientCert(UUID.randomUUID()), TENANT_A,
+                sampleRequest("fp-audit-foreign"));
+        var device = deviceRepository.findById(foreign.body().deviceId()).orElseThrow();
+        device.setTenantId(TENANT_B);
+        device.setOrgId(TENANT_B);
+        device.setHostname("DESKTOP-FOREIGN");
+        deviceRepository.saveAndFlush(device);
+
+        assertThatThrownBy(() -> service.autoEnroll(TestX509Certs.validClientCert(UUID.randomUUID()), TENANT_A,
+                sampleRequest("fp-audit-foreign")))
+                .isInstanceOf(ResponseStatusException.class)
+                .hasMessageContaining("FINGERPRINT_CONFLICT");
+
+        var conflictAudits = auditRepository.findAll().stream()
+                .filter(e -> e.getEventType().equals(MachineCertAutoEnrollService.EVENT_FAILED))
+                .filter(e -> e.getTenantId().equals(TENANT_A))
+                .filter(e -> "FINGERPRINT_CONFLICT".equals(e.getMetadata().get("reason")))
+                .toList();
+        assertThat(conflictAudits).hasSize(1);
+        assertThat(String.valueOf(conflictAudits.get(0).getMetadata()))
+                .doesNotContain(foreign.body().deviceId().toString());
     }
 
     @Test

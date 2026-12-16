@@ -6,6 +6,7 @@ import com.example.endpointadmin.model.CommandType;
 import com.example.endpointadmin.security.DeviceCredentialResult;
 import com.example.endpointadmin.security.TestX509Certs;
 import com.example.endpointadmin.service.EndpointAgentCommandService;
+import com.example.endpointadmin.service.EndpointHeartbeatService;
 import com.example.endpointadmin.service.MachineCertAutoEnrollService;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -64,6 +65,10 @@ class AgentMachineCertCommandControllerTest {
 
     @MockitoBean
     private EndpointAgentCommandService commandService;
+
+    // gitops#2802: the poll now records liveness through the heartbeat service.
+    @MockitoBean
+    private EndpointHeartbeatService heartbeatService;
 
     private static RequestPostProcessor mtlsRequest(X509Certificate cert) {
         return request -> {

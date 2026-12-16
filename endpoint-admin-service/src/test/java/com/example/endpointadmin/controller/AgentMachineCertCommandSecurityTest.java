@@ -3,6 +3,7 @@ package com.example.endpointadmin.controller;
 import com.example.commonauth.openfga.OpenFgaAuthzService;
 import com.example.endpointadmin.config.MtlsSecurityConfig;
 import com.example.endpointadmin.service.EndpointAgentCommandService;
+import com.example.endpointadmin.service.EndpointHeartbeatService;
 import com.example.endpointadmin.service.MachineCertAutoEnrollService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -43,6 +44,10 @@ class AgentMachineCertCommandSecurityTest {
 
     @MockitoBean
     private EndpointAgentCommandService commandService;
+
+    // gitops#2802: the poll now records liveness through the heartbeat service.
+    @MockitoBean
+    private EndpointHeartbeatService heartbeatService;
 
     @MockitoBean
     private OpenFgaAuthzService authzService;

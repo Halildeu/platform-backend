@@ -144,6 +144,19 @@ public class MachineCertAutoEnrollService {
                         ));
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "TENANT_BOUNDARY");
             }
+            // gitops#2802 F3: same contract as authenticateLifecycle — the bound device
+            // must be in the request tenant too (device_id is a single-column FK). Checked
+            // before the decommission check, rotation and the success audit, so a
+            // mismatch gets one 403 whatever the device's state and its id is not returned.
+            if (active.getDevice() != null && !tenantId.equals(active.getDevice().getTenantId())) {
+                recordFailure(tenantId, parsed, "TENANT_BOUNDARY",
+                        Map.of(
+                                "reason", "TENANT_BOUNDARY",
+                                "sanUri", parsed.sanUri(),
+                                "requestTenantId", tenantId.toString()
+                        ));
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "TENANT_BOUNDARY");
+            }
             // Codex 019ea789 post-impl must-fix: the already-enrolled active-cert
             // path must ALSO reject a DECOMMISSIONED device — it returns early
             // without reaching adoptOrCreateDevice (where the no-revive guard
@@ -179,13 +192,7 @@ public class MachineCertAutoEnrollService {
                 .findActiveByTenantAndMachineFingerprint(tenantId, request.machineFingerprint());
         if (!fpClashes.isEmpty()) {
             recordFailure(tenantId, parsed, "FINGERPRINT_CONFLICT",
-                    Map.of(
-                            "reason", "FINGERPRINT_CONFLICT",
-                            "certThumbprint", parsed.thumbprint(),
-                            "hostname", safe(request.hostname()),
-                            "conflictingDeviceIds",
-                            fpClashes.stream().map(c -> c.getDevice().getId().toString()).toList()
-                    ));
+                    fingerprintConflictAudit(tenantId, parsed, request, fpClashes));
             throw new ResponseStatusException(HttpStatus.CONFLICT, "FINGERPRINT_CONFLICT");
         }
 
@@ -277,6 +284,13 @@ public class MachineCertAutoEnrollService {
         if (active.getDevice() == null || active.getDevice().getId() == null) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "DEVICE_RE_ENROLL_REQUIRED");
         }
+        // gitops#2802 F3: device_id is a single-column FK, so a corrupt/raced row could pair
+        // this tenant's cert with another tenant's device. The bound device must be in
+        // the same tenant too, before anything reveals or writes its state (liveness,
+        // claim, heartbeat, result).
+        if (!tenantId.equals(active.getDevice().getTenantId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "TENANT_BOUNDARY");
+        }
         if (active.getDevice().getStatus() == DeviceStatus.DECOMMISSIONED) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Endpoint device is decommissioned; admin reactivation is required before lifecycle use.");
@@ -328,14 +342,31 @@ public class MachineCertAutoEnrollService {
         }
 
         recordFailure(tenantId, parsed, "FINGERPRINT_CONFLICT",
-                Map.of(
-                        "reason", "FINGERPRINT_CONFLICT",
-                        "certThumbprint", parsed.thumbprint(),
-                        "hostname", safe(request.hostname()),
-                        "conflictingDeviceIds",
-                        fpClashes.stream().map(c -> c.getDevice().getId().toString()).toList()
-                ));
+                fingerprintConflictAudit(tenantId, parsed, request, fpClashes));
         throw new ResponseStatusException(HttpStatus.CONFLICT, "FINGERPRINT_CONFLICT");
+    }
+
+    /**
+     * gitops#2802 tenant boundary: the failure audit is written to the requesting tenant, so it names
+     * only that tenant's conflicting devices. A clash whose bound device is missing or sits in another
+     * tenant (an inconsistent binding) is counted, never identified. The 409 itself is unchanged.
+     */
+    private Map<String, Object> fingerprintConflictAudit(UUID tenantId,
+                                                         MachineCertExtractor.ParsedCert parsed,
+                                                         AutoEnrollmentRequest request,
+                                                         List<EndpointMachineCert> clashes) {
+        List<String> sameTenantDeviceIds = clashes.stream()
+                .map(EndpointMachineCert::getDevice)
+                .filter(d -> d != null && d.getId() != null && tenantId.equals(d.getTenantId()))
+                .map(d -> d.getId().toString())
+                .toList();
+        return Map.of(
+                "reason", "FINGERPRINT_CONFLICT",
+                "certThumbprint", parsed.thumbprint(),
+                "hostname", safe(request.hostname()),
+                "conflictingDeviceIds", sameTenantDeviceIds,
+                "otherConflictCount", clashes.size() - sameTenantDeviceIds.size()
+        );
     }
 
     private boolean samePresentedCertificate(EndpointMachineCert active,
@@ -419,7 +450,11 @@ public class MachineCertAutoEnrollService {
         device.setMachineFingerprint(request.machineFingerprint());
         device.setDomainName(request.domain());
         device.setStatus(DeviceStatus.ONLINE);
-        device.setLastSeenAt(now);
+        // gitops#2802 F1: `now` was read before the device row; a poll may have recorded a
+        // newer contact in between, so never move lastSeenAt backwards.
+        if (device.getLastSeenAt() == null || now.isAfter(device.getLastSeenAt())) {
+            device.setLastSeenAt(now);
+        }
         if (device.getEnrolledAt() == null) {
             device.setEnrolledAt(now);
         }
