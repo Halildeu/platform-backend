@@ -154,6 +154,27 @@ class AuditIntegrityVerifierTest {
     }
 
     @Test
+    void floatingPointValuesThatJsonbDoesNotRoundTripAreRefused() {
+        // BE-016: Postgres jsonb stores 1.0E7 as 10000000, so the v1 hash of the in-memory row
+        // would no longer match the stored row. record() refuses such values before hashing.
+        assertThatThrownBy(() -> record(TENANT_A, "BIG", Map.of("d", 1.0E7)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("metadata.d");
+        assertThatThrownBy(() -> auditService.record(TENANT_A, null, null, "BEFORE", "A", "s", "c",
+                Map.of(), Map.of("x", Map.of("y", java.util.List.of(new java.math.BigDecimal("1.50")))), null))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("before_state.x.y[0]");
+        assertThatThrownBy(() -> auditService.record(TENANT_A, null, null, "AFTER", "A", "s", "c",
+                Map.of(), null, Map.of("nan", Double.NaN)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("after_state.nan");
+    }
+
+    @Test
+    void integersAndRoundTrippingDecimalsAreStillRecorded() {
+        record(TENANT_A, "OK", Map.of("i", 10_000_000, "l", Long.MIN_VALUE, "d", 0.5, "tiny", 1.0E-5, "neg", -9_999_999.5));
+        entityManager.flush();
+        assertThat(verifier.verifyTenant(TENANT_A).valid()).isTrue();
+    }
+
+    @Test
     void tamperedEventHashIsDetected() {
         EndpointAuditEvent target = record(TENANT_A, "EVENT_1", Map.of("k", "v1"));
         record(TENANT_A, "EVENT_2", Map.of("k", "v2"));
