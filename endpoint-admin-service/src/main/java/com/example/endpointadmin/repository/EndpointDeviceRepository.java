@@ -62,6 +62,16 @@ public interface EndpointDeviceRepository extends JpaRepository<EndpointDevice, 
      * optimistic-lock exceptions for normal operator concurrency). MUST be
      * called inside a transaction.
      */
+    /**
+     * gitops#2802 F1 — row-locking read for the heartbeat: the device row is read and
+     * written under one {@code PESSIMISTIC_WRITE} lock, so a concurrent poll,
+     * reconcile or heartbeat waits instead of being overwritten or failing on the
+     * version check. MUST be called inside a transaction.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select d from EndpointDevice d where d.id = :id")
+    Optional<EndpointDevice> findByIdForUpdate(@Param("id") UUID id);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("""
             select d
@@ -154,11 +164,16 @@ public interface EndpointDeviceRepository extends JpaRepository<EndpointDevice, 
      * only ever passes {@code ONLINE} or {@code STALE}. A returning heartbeat sets
      * the device back to {@code ONLINE} ({@code EndpointHeartbeatService}), so this is
      * a one-way demotion that self-heals on the next heartbeat.
+     *
+     * <p>gitops#2802 F1: the bulk update bumps {@code version} like a JPA save would, so an
+     * entity loaded before the demotion cannot write its stale status back — its
+     * save fails with an optimistic-lock conflict instead.
      */
     @Modifying(clearAutomatically = true)
     @Query("""
             update EndpointDevice d
-               set d.status = :toStatus
+               set d.status = :toStatus,
+                   d.version = d.version + 1
              where d.status = :fromStatus
                and d.lastSeenAt is not null
                and d.lastSeenAt < :threshold
@@ -166,4 +181,40 @@ public interface EndpointDeviceRepository extends JpaRepository<EndpointDevice, 
     int demoteStaleDevices(@Param("fromStatus") DeviceStatus fromStatus,
                            @Param("toStatus") DeviceStatus toStatus,
                            @Param("threshold") Instant threshold);
+
+    /**
+     * platform-k8s-gitops#2802 — liveness from an authenticated command poll. A
+     * machine-cert agent polls commands but does not POST a heartbeat, so without
+     * this its {@code lastSeenAt} froze, {@link #demoteStaleDevices} demoted it and
+     * the claim path (ONLINE only) stopped serving it. One atomic conditional row
+     * update that bumps {@code version} (gitops#2802 F1: an entity loaded before the poll
+     * cannot silently write its stale status/lastSeen back):
+     * <ul>
+     *   <li>only {@code ONLINE}/{@code STALE}/{@code OFFLINE} rows — a
+     *       {@code DECOMMISSIONED} or {@code PENDING_ENROLLMENT} device is never
+     *       touched, even if it changed state after authentication;</li>
+     *   <li>an {@code ONLINE} device whose {@code lastSeenAt} is newer than
+     *       {@code refreshBefore} is left alone (no write per poll); at exactly
+     *       {@code refreshBefore} it is refreshed (gitops#2802 F2: inclusive boundary);</li>
+     *   <li>{@code lastSeenAt} never moves backwards.</li>
+     * </ul>
+     * A demoted ({@code STALE}/{@code OFFLINE}) device returns to {@code ONLINE},
+     * exactly as a returning heartbeat self-heals it. Returns rows updated (0 or 1).
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update EndpointDevice d
+               set d.lastSeenAt = :now,
+                   d.status = :online,
+                   d.version = d.version + 1
+             where d.id = :deviceId
+               and d.status in :live
+               and (d.lastSeenAt is null or d.lastSeenAt < :now)
+               and (d.status <> :online or d.lastSeenAt is null or d.lastSeenAt <= :refreshBefore)
+            """)
+    int refreshLivenessFromPoll(@Param("deviceId") UUID deviceId,
+                                @Param("now") Instant now,
+                                @Param("refreshBefore") Instant refreshBefore,
+                                @Param("online") DeviceStatus online,
+                                @Param("live") Collection<DeviceStatus> live);
 }

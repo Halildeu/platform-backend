@@ -5,6 +5,7 @@ import com.example.endpointadmin.dto.v1.agent.AgentCommandResponse;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResultRequest;
 import com.example.endpointadmin.security.DeviceCredentialResult;
 import com.example.endpointadmin.service.EndpointAgentCommandService;
+import com.example.endpointadmin.service.EndpointHeartbeatService;
 import com.example.endpointadmin.service.MachineCertAutoEnrollService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
@@ -48,6 +49,7 @@ public class AgentMachineCertCommandController {
 
     private final MachineCertAutoEnrollService certService;
     private final EndpointAgentCommandService commandService;
+    private final EndpointHeartbeatService heartbeatService;
     private final boolean forwardHeaderEnabled;
 
     // Same passthrough tenant-authority model as enrollment/heartbeat: when a
@@ -62,12 +64,14 @@ public class AgentMachineCertCommandController {
     public AgentMachineCertCommandController(
             MachineCertAutoEnrollService certService,
             EndpointAgentCommandService commandService,
+            EndpointHeartbeatService heartbeatService,
             @Value("${endpoint-admin.mtls.forward-header.enabled:false}") boolean forwardHeaderEnabled,
             @Value("${endpoint-admin.mtls.passthrough.enabled:false}") boolean passthroughEnabled,
             @Value("${endpoint-admin.mtls.passthrough.port:8443}") int passthroughPort,
             @Value("${endpoint-admin.mtls.passthrough.fixed-tenant-id:}") String passthroughFixedTenantId) {
         this.certService = certService;
         this.commandService = commandService;
+        this.heartbeatService = heartbeatService;
         this.forwardHeaderEnabled = forwardHeaderEnabled;
         this.passthroughEnabled = passthroughEnabled;
         this.passthroughPort = passthroughPort;
@@ -77,6 +81,9 @@ public class AgentMachineCertCommandController {
     @GetMapping("/next")
     public ResponseEntity<AgentCommandResponse> nextCommand(HttpServletRequest servletRequest) {
         DeviceCredentialResult principal = authenticate(servletRequest);
+        // platform-k8s-gitops#2802: a machine-cert agent polls but does not post a
+        // heartbeat; record its liveness (throttled) before the ONLINE-only claim.
+        heartbeatService.recordCommandPoll(principal);
         return commandService.claimNext(principal)
                 .map(ResponseEntity::ok)
                 .orElseGet(() -> ResponseEntity.noContent().build());
