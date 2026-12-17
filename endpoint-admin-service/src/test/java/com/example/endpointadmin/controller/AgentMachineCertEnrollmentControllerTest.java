@@ -105,6 +105,22 @@ class AgentMachineCertEnrollmentControllerTest {
     }
 
     @Test
+    void aVersionConflictWhileAdoptingTheDeviceIsA409() throws Exception {
+        // gitops#2802 F1: a device row changed after it was read surfaces as an optimistic-lock conflict;
+        // GlobalExceptionHandler maps it to 409 (the agent retries).
+        when(service.autoEnroll(any(), eq(TENANT_A), any()))
+                .thenThrow(new org.springframework.orm.ObjectOptimisticLockingFailureException(
+                        com.example.endpointadmin.model.EndpointDevice.class, UUID.randomUUID()));
+
+        mockMvc.perform(post("/api/v1/endpoint-agent/endpoint-enrollments/auto")
+                        .contentType("application/json")
+                        .header(AgentMachineCertEnrollmentController.TENANT_HEADER, TENANT_A.toString())
+                        .content(requestBody())
+                        .with(withClientCert(TestX509Certs.validClientCert(UUID.randomUUID()))))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
     void idempotentRepeatReturns200() throws Exception {
         UUID guid = UUID.randomUUID();
         UUID deviceId = UUID.randomUUID();

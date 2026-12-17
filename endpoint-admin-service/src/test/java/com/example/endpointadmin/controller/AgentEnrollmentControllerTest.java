@@ -68,4 +68,27 @@ class AgentEnrollmentControllerTest {
                 .andExpect(jsonPath("$.secret").value("plain-secret"))
                 .andExpect(jsonPath("$.hmacAlgorithm").value("HMAC-SHA256"));
     }
+
+    @Test
+    void aVersionConflictWhileUpdatingTheDeviceIsA409() throws Exception {
+        // gitops#2802 F1: re-enrollment of a device changed after it was read -> optimistic lock -> 409.
+        when(enrollmentService.consumeEnrollment(any(), eq("127.0.0.1")))
+                .thenThrow(new org.springframework.orm.ObjectOptimisticLockingFailureException(
+                        com.example.endpointadmin.model.EndpointDevice.class, UUID.randomUUID()));
+
+        mockMvc.perform(post("/api/v1/agent/enrollments/consume")
+                        .contentType("application/json")
+                        .content("""
+                                {
+                                  "enrollmentToken": "token",
+                                  "hostname": "PC-001",
+                                  "osType": "WINDOWS",
+                                  "osVersion": "Windows 11 Pro",
+                                  "agentVersion": "0.1.0",
+                                  "machineFingerprint": "fp-001",
+                                  "domainName": "corp.local"
+                                }
+                                """))
+                .andExpect(status().isConflict());
+    }
 }

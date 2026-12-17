@@ -39,6 +39,32 @@ class EndpointHeartbeatServiceTest {
     private EndpointHeartbeatRepository heartbeatRepository;
 
     @Test
+    void anAuthenticatedPollRefreshesAStaleDevice_withoutAHeartbeatRow() {
+        // platform-k8s-gitops#2802 (H2 slice; PostgreSQL semantics in
+        // DevicePollLivenessPostgresIntegrationTest).
+        EndpointDevice device = device(DeviceStatus.STALE);
+        device.setLastSeenAt(Instant.now().minusSeconds(600));
+        device = deviceRepository.saveAndFlush(device);
+        long heartbeats = heartbeatRepository.count();
+
+        boolean updated = heartbeatService.recordCommandPoll(
+                new DeviceCredentialResult(device.getId().toString(), "machine-cert:x", Instant.now()));
+
+        assertThat(updated).isTrue();
+        EndpointDevice after = deviceRepository.findById(device.getId()).orElseThrow();
+        assertThat(after.getStatus()).isEqualTo(DeviceStatus.ONLINE);
+        assertThat(after.getLastSeenAt()).isAfter(Instant.now().minusSeconds(5));
+        assertThat(heartbeatRepository.count()).isEqualTo(heartbeats);
+    }
+
+    @Test
+    void aPollWithoutAValidDeviceIdIsRejected() {
+        assertThatThrownBy(() -> heartbeatService.recordCommandPoll(
+                new DeviceCredentialResult("not-a-uuid", "machine-cert:x", Instant.now())))
+                .isInstanceOf(DeviceCredentialException.class);
+    }
+
+    @Test
     void recordHeartbeatUpdatesDeviceAndStoresPayload() {
         EndpointDevice device = deviceRepository.saveAndFlush(device(DeviceStatus.OFFLINE));
         AgentHeartbeatRequest request = new AgentHeartbeatRequest(

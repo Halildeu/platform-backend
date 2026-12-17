@@ -10,12 +10,15 @@ import com.example.endpointadmin.repository.EndpointDeviceRepository;
 import com.example.endpointadmin.repository.EndpointHeartbeatRepository;
 import com.example.endpointadmin.security.DeviceCredentialException;
 import com.example.endpointadmin.security.DeviceCredentialResult;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -26,16 +29,58 @@ import java.util.UUID;
 @Service
 public class EndpointHeartbeatService {
 
+    /**
+     * Default write throttle for poll liveness (gitops#2802 F2). gitops#2802 accepts the
+     * fix when {@code last_seen_at} advances within one poll interval; the agent
+     * polls every 30 s, so the throttle is half of that: every regular poll (even
+     * with up to 15 s of jitter) advances lastSeen, while a retry storm or a burst
+     * writes at most once per 15 s per device. Well under the 5 min stale TTL.
+     */
+    static final Duration DEFAULT_POLL_REFRESH_INTERVAL = Duration.ofSeconds(15);
+    private static final List<DeviceStatus> LIVE_STATUSES =
+            List.of(DeviceStatus.ONLINE, DeviceStatus.STALE, DeviceStatus.OFFLINE);
+
     private final EndpointDeviceRepository deviceRepository;
     private final EndpointHeartbeatRepository heartbeatRepository;
     private final Clock clock;
+    private final Duration pollRefreshInterval;
 
     public EndpointHeartbeatService(EndpointDeviceRepository deviceRepository,
                                     EndpointHeartbeatRepository heartbeatRepository,
                                     Clock clock) {
+        this(deviceRepository, heartbeatRepository, clock, DEFAULT_POLL_REFRESH_INTERVAL);
+    }
+
+    @Autowired
+    public EndpointHeartbeatService(EndpointDeviceRepository deviceRepository,
+                                    EndpointHeartbeatRepository heartbeatRepository,
+                                    Clock clock,
+                                    @Value("${endpoint-admin.device-liveness.poll-refresh-interval:PT15S}")
+                                    Duration pollRefreshInterval) {
         this.deviceRepository = deviceRepository;
         this.heartbeatRepository = heartbeatRepository;
         this.clock = clock;
+        // Fail-safe: a non-positive interval would write on every poll.
+        this.pollRefreshInterval = (pollRefreshInterval == null || pollRefreshInterval.isNegative()
+                || pollRefreshInterval.isZero()) ? DEFAULT_POLL_REFRESH_INTERVAL : pollRefreshInterval;
+    }
+
+    /**
+     * platform-k8s-gitops#2802 — an authenticated command poll is proof the agent
+     * is alive. Refreshes {@code lastSeenAt} (and self-heals a STALE/OFFLINE device
+     * to ONLINE, as a heartbeat does) at most once per {@code pollRefreshInterval}
+     * for an ONLINE device (a poll exactly one interval after the last contact writes). It records NO heartbeat row: a poll carries no
+     * capabilities, so heartbeat-freshness gates keep their meaning. Decommissioned
+     * and pending devices are never touched (enforced in the update itself).
+     *
+     * @return true when the device row was updated
+     */
+    @Transactional
+    public boolean recordCommandPoll(DeviceCredentialResult principal) {
+        UUID deviceId = resolveDeviceId(principal);
+        Instant now = Instant.now(clock);
+        return deviceRepository.refreshLivenessFromPoll(deviceId, now, now.minus(pollRefreshInterval),
+                DeviceStatus.ONLINE, LIVE_STATUSES) > 0;
     }
 
     @Transactional
@@ -45,7 +90,8 @@ public class EndpointHeartbeatService {
                                                   String agentMode) {
         UUID deviceId = resolveDeviceId(principal);
         Instant now = Instant.now(clock);
-        EndpointDevice device = deviceRepository.findById(deviceId)
+        // gitops#2802 F1: read under a row lock so no concurrent liveness writer interleaves.
+        EndpointDevice device = deviceRepository.findByIdForUpdate(deviceId)
                 .orElseThrow(() -> new DeviceCredentialException(
                         "DEVICE_RE_ENROLL_REQUIRED",
                         "Device credential is stale; re-enrollment is required."));
@@ -60,7 +106,11 @@ public class EndpointHeartbeatService {
         OsType osType = request.resolvedOsType();
 
         device.setStatus(DeviceStatus.ONLINE);
-        device.setLastSeenAt(now);
+        // gitops#2802 F1: never move lastSeenAt backwards (the clock was read before the
+        // row; a poll may have recorded a newer contact in between).
+        if (device.getLastSeenAt() == null || now.isAfter(device.getLastSeenAt())) {
+            device.setLastSeenAt(now);
+        }
         if (activeUser != null) {
             device.setActiveUser(trimToNull(activeUser));
         }
