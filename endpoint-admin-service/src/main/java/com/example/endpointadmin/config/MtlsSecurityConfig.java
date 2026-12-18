@@ -43,7 +43,10 @@ public class MtlsSecurityConfig {
                                 // Spring MVC return the UUID conversion 400 for
                                 // malformed ids; method-level deny tests keep
                                 // non-POST variants closed.
-                                "/api/v1/endpoint-agent/commands/*/result").permitAll()
+                                "/api/v1/endpoint-agent/commands/*/result",
+                                // BE-013: maintenance-token consume; the controller requires the
+                                // enrolled client certificate (no cert -> 401)
+                                "/api/v1/endpoint-agent/maintenance-tokens/consume").permitAll()
                         .anyRequest().denyAll()
                 );
         return http.build();

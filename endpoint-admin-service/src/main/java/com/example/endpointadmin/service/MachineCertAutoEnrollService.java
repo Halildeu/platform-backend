@@ -274,6 +274,21 @@ public class MachineCertAutoEnrollService {
      */
     @Transactional(readOnly = true)
     public DeviceCredentialResult authenticateLifecycle(X509Certificate cert, UUID tenantId) {
+        return authenticateLifecycle(cert, tenantId, false);
+    }
+
+    /**
+     * BE-013 — {@link #authenticateLifecycle} for calls that must come from the device's current
+     * certificate (maintenance-token consume): the presented certificate's SHA-256 thumbprint must
+     * be the thumbprint of the same active certificate record that supplies the device and the
+     * tenant. One read, one record: a rotation that commits meanwhile cannot mix two records.
+     */
+    @Transactional(readOnly = true)
+    public DeviceCredentialResult authenticateLifecycleWithCurrentCertificate(X509Certificate cert, UUID tenantId) {
+        return authenticateLifecycle(cert, tenantId, true);
+    }
+
+    private DeviceCredentialResult authenticateLifecycle(X509Certificate cert, UUID tenantId, boolean currentCertificateOnly) {
         Instant now = Instant.now(clock);
         MachineCertExtractor.ParsedCert parsed;
         try {
@@ -312,6 +327,11 @@ public class MachineCertAutoEnrollService {
             }
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Endpoint device is decommissioned; admin reactivation is required before lifecycle use.");
+        }
+
+        if (currentCertificateOnly && (active.getCertThumbprint() == null || parsed.thumbprint() == null
+                || !active.getCertThumbprint().equalsIgnoreCase(parsed.thumbprint()))) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "MACHINE_CERT_NOT_CURRENT");
         }
 
         return new DeviceCredentialResult(
