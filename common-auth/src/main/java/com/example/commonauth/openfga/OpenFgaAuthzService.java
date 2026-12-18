@@ -1065,6 +1065,17 @@ public class OpenFgaAuthzService {
         return enabled;
     }
 
+    /**
+     * Whether authorization was switched on in configuration, independent of whether the
+     * OpenFGA client could actually be built. {@link #isEnabled()} is {@code false} in both
+     * the "switched off" and the "switched on but no client" cases; callers that must fail
+     * closed on the latter (an outage, not a choice) use this to tell them apart.
+     * Additive: no existing behaviour depends on it.
+     */
+    public boolean isConfiguredEnabled() {
+        return properties.isEnabled();
+    }
+
     private List<String> devFallbackIds(String objectType) {
         OpenFgaProperties.DevScope dev = properties.getDevScope();
         return switch (objectType) {

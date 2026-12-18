@@ -32,7 +32,19 @@ public class EndpointAdminRequireModuleInterceptor implements HandlerInterceptor
         if (annotation == null) {
             annotation = handlerMethod.getBeanType().getAnnotation(RequireModule.class);
         }
-        if (annotation == null || !authzService.isEnabled()) {
+        if (annotation == null) {
+            return true;
+        }
+        if (!authzService.isEnabled()) {
+            if (authzService.isConfiguredEnabled()) {
+                // Authorization is switched on but the OpenFGA client could not be built.
+                // That is an outage, not "authorization off": deny instead of waving the
+                // request through.
+                log.error("Endpoint admin authz denied: OpenFGA is enabled in configuration but its client is unavailable ({})",
+                        handlerMethod.getMethod().getName());
+                writeForbidden(response);
+                return false;
+            }
             return true;
         }
 
@@ -45,17 +57,27 @@ public class EndpointAdminRequireModuleInterceptor implements HandlerInterceptor
             return false;
         }
 
-        boolean allowed = authzService.check(userId, annotation.relation(), "module", annotation.value());
-        if (!allowed) {
-            log.info("endpoint-admin.authz user={} relation={} object=module:{} allowed=false",
-                    userId, annotation.relation(), annotation.value());
-            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
-            response.setContentType("application/json");
-            response.getWriter().write("{\"error\":\"forbidden\",\"message\":\"Access denied\"}");
+        // platform-k8s-gitops#2556: a revoked grant must stop on the first new request.
+        // The shared check cache keeps a positive answer for its TTL and is never told
+        // about revocations made through permission-service, so this gate asks OpenFGA
+        // on every request (cache-bypassing, HIGHER_CONSISTENCY, bounded, fail-closed).
+        OpenFgaAuthzService.CheckResult decision = authzService.checkPrincipalFreshResult(
+                "user:" + userId, annotation.relation(), "module", annotation.value());
+        if (decision == null || !decision.allowed()) {
+            log.info("endpoint-admin.authz user={} relation={} object=module:{} allowed=false reason={}",
+                    userId, annotation.relation(), annotation.value(),
+                    decision == null ? "no_decision" : decision.reason());
+            writeForbidden(response);
             return false;
         }
 
         return true;
+    }
+
+    private static void writeForbidden(HttpServletResponse response) throws java.io.IOException {
+        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        response.setContentType("application/json");
+        response.getWriter().write("{\"error\":\"forbidden\",\"message\":\"Access denied\"}");
     }
 
     private String extractUserId() {

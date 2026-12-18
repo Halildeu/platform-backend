@@ -90,8 +90,8 @@ class AdminEndpointAuthorizationSecurityTest {
 
     @Test
     void viewerCanReadEndpointDevices() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.VIEWER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(true);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.VIEWER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(true, "granted"));
         when(deviceService.listDevices(TENANT_ID)).thenReturn(List.of(deviceDto()));
 
         mockMvc.perform(get("/api/v1/admin/endpoint-devices").with(adminJwt("user-1")))
@@ -104,8 +104,8 @@ class AdminEndpointAuthorizationSecurityTest {
 
     @Test
     void deniedViewerCannotReadEndpointDevices() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.VIEWER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(false);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.VIEWER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(false, "no_relation"));
 
         mockMvc.perform(get("/api/v1/admin/endpoint-devices").with(adminJwt("user-1")))
                 .andExpect(status().isForbidden());
@@ -115,8 +115,8 @@ class AdminEndpointAuthorizationSecurityTest {
 
     @Test
     void viewerCannotCreateMaintenanceToken() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(false);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(false, "no_relation"));
 
         mockMvc.perform(post("/api/v1/admin/endpoint-devices/{deviceId}/maintenance-tokens", DEVICE_ID)
                         .with(adminJwt("user-1"))
@@ -135,8 +135,8 @@ class AdminEndpointAuthorizationSecurityTest {
 
     @Test
     void viewerCannotRenewTpmCertificate() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(false);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(false, "no_relation"));
 
         mockMvc.perform(post("/api/v1/admin/endpoint-devices/{deviceId}/tpm-renewals", DEVICE_ID)
                         .with(adminJwt("user-1"))
@@ -154,8 +154,8 @@ class AdminEndpointAuthorizationSecurityTest {
 
     @Test
     void managerCanCreateMaintenanceToken() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(true);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(true, "granted"));
         when(maintenanceTokenService.createToken(any(), eq(DEVICE_ID), any()))
                 .thenReturn(new CreateMaintenanceTokenResponse(
                         TOKEN_ID,
@@ -181,8 +181,8 @@ class AdminEndpointAuthorizationSecurityTest {
 
     @Test
     void viewerCannotUpdateDeviceRolloutAssignment() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(false);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(false, "no_relation"));
 
         mockMvc.perform(patch("/api/v1/admin/endpoint-devices/{deviceId}/rollout", DEVICE_ID)
                         .with(adminJwt("user-1"))
@@ -200,8 +200,8 @@ class AdminEndpointAuthorizationSecurityTest {
 
     @Test
     void managerCanUpdateDeviceRolloutAssignment() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(true);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.MANAGER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(true, "granted"));
         Instant now = Instant.parse("2026-04-28T10:00:00Z");
         EndpointDeviceDto updated = new EndpointDeviceDto(
                 DEVICE_ID,

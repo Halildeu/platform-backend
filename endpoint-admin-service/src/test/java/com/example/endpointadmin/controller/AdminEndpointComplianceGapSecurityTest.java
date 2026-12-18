@@ -82,8 +82,8 @@ class AdminEndpointComplianceGapSecurityTest {
 
     @Test
     void deniedViewerCannotReadComplianceGap() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.VIEWER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(false);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.VIEWER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(false, "no_relation"));
 
         mockMvc.perform(get("/api/v1/admin/endpoint-devices/compliance-gap").with(adminJwt("user-1")))
                 .andExpect(status().isForbidden());
@@ -93,8 +93,8 @@ class AdminEndpointComplianceGapSecurityTest {
 
     @Test
     void viewerCanReadComplianceGap() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.VIEWER, "module", EndpointAdminAuthz.MODULE))
-                .thenReturn(true);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.VIEWER, "module", EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(true, "granted"));
         when(gapService.findGaps(any(), any(), any(), anyInt(), anyInt()))
                 .thenReturn(new ComplianceGapResponse(
                         List.of(), 0, 1, 50,

@@ -192,8 +192,9 @@ class AdminProhibitedSoftwareControllerTest {
     @Test
     void viewerCannotCreateRule() throws Exception {
         // can_manage denied → 403 even though body is valid.
-        when(authzService.check("user-1", EndpointAdminAuthz.MANAGER, "module",
-                EndpointAdminAuthz.MODULE)).thenReturn(false);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.MANAGER, "module",
+                EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(false, "no_relation"));
 
         mockMvc.perform(post("/api/v1/admin/prohibited-software/rules")
                         .with(adminJwt("user-1"))
@@ -211,8 +212,9 @@ class AdminProhibitedSoftwareControllerTest {
 
     @Test
     void viewerCannotDeleteRule() throws Exception {
-        when(authzService.check("user-1", EndpointAdminAuthz.MANAGER, "module",
-                EndpointAdminAuthz.MODULE)).thenReturn(false);
+        when(authzService.checkPrincipalFreshResult("user:user-1", EndpointAdminAuthz.MANAGER, "module",
+                EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(false, "no_relation"));
 
         mockMvc.perform(delete("/api/v1/admin/prohibited-software/rules/{id}", RULE_ID)
                         .with(adminJwt("user-1")))
@@ -273,18 +275,21 @@ class AdminProhibitedSoftwareControllerTest {
     // ── Helpers ───────────────────────────────────────────────────────
 
     private void allowViewer(String subject) {
-        when(authzService.check(subject, EndpointAdminAuthz.VIEWER, "module",
-                EndpointAdminAuthz.MODULE)).thenReturn(true);
+        when(authzService.checkPrincipalFreshResult("user:" + subject, EndpointAdminAuthz.VIEWER, "module",
+                EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(true, "granted"));
     }
 
     private void allowManager(String subject) {
-        when(authzService.check(subject, EndpointAdminAuthz.MANAGER, "module",
-                EndpointAdminAuthz.MODULE)).thenReturn(true);
+        when(authzService.checkPrincipalFreshResult("user:" + subject, EndpointAdminAuthz.MANAGER, "module",
+                EndpointAdminAuthz.MODULE))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(true, "granted"));
     }
 
     private void denyAll(String subject) {
-        when(authzService.check(eq(subject), any(), eq("module"),
-                eq(EndpointAdminAuthz.MODULE))).thenReturn(false);
+        when(authzService.checkPrincipalFreshResult(eq("user:" + subject), any(), eq("module"),
+                eq(EndpointAdminAuthz.MODULE)))
+                .thenReturn(new OpenFgaAuthzService.CheckResult(false, "no_relation"));
     }
 
     private static ProhibitedSoftwareRuleResponse ruleResponse() {
