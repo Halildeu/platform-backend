@@ -21,6 +21,12 @@ import java.util.UUID;
  */
 public interface EndpointMachineCertRepository extends JpaRepository<EndpointMachineCert, UUID> {
 
+    /**
+     * BE-014 — revoked records of exactly this certificate: same SAN URI and same SHA-256
+     * thumbprint of the presented DER certificate.
+     */
+    List<EndpointMachineCert> findBySanUriAndCertThumbprintAndRevokedAtIsNotNull(String sanUri, String certThumbprint);
+
     @Query("""
             SELECT c FROM EndpointMachineCert c
             WHERE c.sanUri = :sanUri

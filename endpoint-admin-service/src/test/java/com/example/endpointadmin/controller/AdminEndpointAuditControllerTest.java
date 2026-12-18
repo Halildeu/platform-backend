@@ -76,4 +76,29 @@ class AdminEndpointAuditControllerTest {
 
         verify(auditService).listEvents(TENANT_ID, DEVICE_ID, COMMAND_ID, "ENDPOINT_COMMAND_CREATED", 25);
     }
+
+    @Test
+    void listAuditEvents_filtersTheTamperAndOfflineEventTypes_forTheCallersTenantOnly() throws Exception {
+        // BE-014: heartbeat-loss and revoked-identity events are listed and filtered like any other
+        // audit event; the tenant always comes from the caller's context, never from a parameter
+        AdminTenantContext context = new AdminTenantContext(TENANT_ID, "admin@example.com");
+        when(tenantContextResolver.resolveRequired()).thenReturn(context);
+        for (String type : List.of("DEVICE_HEARTBEAT_STALE", "DEVICE_HEARTBEAT_LOST", "AGENT_REVOKED_ACCESS_ATTEMPT")) {
+            when(auditService.listEvents(TENANT_ID, DEVICE_ID, null, type, 50))
+                    .thenReturn(List.of(new EndpointAuditEventDto(
+                            UUID.randomUUID(), TENANT_ID, DEVICE_ID, null, type, "AUDIT_ACTION", "system",
+                            null, Map.of("reason", "x"), null, null, Instant.parse("2026-12-17T10:00:00Z"))));
+
+            mockMvc.perform(get("/api/v1/admin/endpoint-audit-events")
+                            .param("deviceId", DEVICE_ID.toString())
+                            .param("eventType", type)
+                            .param("tenantId", "99999999-9999-9999-9999-999999999999"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$[0].eventType").value(type))
+                    .andExpect(jsonPath("$[0].tenantId").value(TENANT_ID.toString()))
+                    .andExpect(jsonPath("$[0].deviceId").value(DEVICE_ID.toString()));
+
+            verify(auditService).listEvents(TENANT_ID, DEVICE_ID, null, type, 50);
+        }
+    }
 }

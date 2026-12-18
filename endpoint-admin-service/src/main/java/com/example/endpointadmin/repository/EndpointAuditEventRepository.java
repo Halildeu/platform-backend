@@ -12,6 +12,10 @@ import java.util.UUID;
 
 public interface EndpointAuditEventRepository extends JpaRepository<EndpointAuditEvent, UUID> {
 
+    /** BE-014 — whether an event of this type was already recorded for the device since {@code since}. */
+    boolean existsByTenantIdAndDevice_IdAndEventTypeAndOccurredAtAfter(UUID tenantId, UUID deviceId,
+                                                                      String eventType, java.time.Instant since);
+
     List<EndpointAuditEvent> findTop50ByTenantIdOrderByOccurredAtDesc(UUID tenantId);
 
     List<EndpointAuditEvent> findTop50ByDevice_IdOrderByOccurredAtDesc(UUID deviceId);
