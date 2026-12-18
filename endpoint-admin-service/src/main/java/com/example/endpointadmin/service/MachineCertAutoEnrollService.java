@@ -104,6 +104,14 @@ public class MachineCertAutoEnrollService {
         this.clock = clock;
     }
 
+    /** BE-014 — optional, so hand-built services (tests) keep working unchanged. */
+    private com.example.endpointadmin.security.RevokedAgentAccessAuditor revokedAccessAuditor;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setRevokedAgentAccessAuditor(com.example.endpointadmin.security.RevokedAgentAccessAuditor revokedAccessAuditor) {
+        this.revokedAccessAuditor = revokedAccessAuditor;
+    }
+
     /**
      * Self-enroll a machine identified by its presented mTLS client cert.
      *
@@ -274,9 +282,12 @@ public class MachineCertAutoEnrollService {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, ex.getErrorCode());
         }
 
-        EndpointMachineCert active = certRepository.findActiveBySanUri(parsed.sanUri())
-                .orElseThrow(() -> new ResponseStatusException(
-                        HttpStatus.UNAUTHORIZED, "MACHINE_CERT_NOT_ENROLLED"));
+        MachineCertExtractor.ParsedCert presented = parsed;
+        EndpointMachineCert active = certRepository.findActiveBySanUri(presented.sanUri())
+                .orElseThrow(() -> {
+                    auditIfRevokedCert(presented, tenantId);
+                    return new ResponseStatusException(HttpStatus.UNAUTHORIZED, "MACHINE_CERT_NOT_ENROLLED");
+                });
 
         if (!active.getTenantId().equals(tenantId)) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "TENANT_BOUNDARY");
@@ -292,6 +303,13 @@ public class MachineCertAutoEnrollService {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "TENANT_BOUNDARY");
         }
         if (active.getDevice().getStatus() == DeviceStatus.DECOMMISSIONED) {
+            // The attempt is credited to the device only when the presented certificate is this
+            // device's own enrolled certificate: the same record carries the SAN, the SHA-256
+            // fingerprint, the device and the tenant checked above. Another certificate that only
+            // shares the SAN is rejected the same way but never audited in the device's name.
+            if (revokedAccessAuditor != null && isPresentedCertificate(active, presented)) {
+                revokedAccessAuditor.markAttempt(active.getDevice(), "machine-cert", "DEVICE_DECOMMISSIONED");
+            }
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Endpoint device is decommissioned; admin reactivation is required before lifecycle use.");
         }
@@ -521,6 +539,56 @@ public class MachineCertAutoEnrollService {
      * happy path of audit persistence is what callers depend on for
      * forensic queries (Codex 019e6dc9 P0-2 absorb).
      */
+    /**
+     * BE-014 — a lifecycle call with a revoked certificate is a revoked-identity attempt, marked
+     * for the owning device only when the presented certificate is bound unambiguously:
+     * <ul>
+     *   <li>its revoked record(s) match both the SAN URI and the SHA-256 thumbprint of the
+     *       presented certificate (a different certificate with the same SAN is unknown);</li>
+     *   <li>all matches name the same device and tenant, the device belongs to the certificate's
+     *       tenant, and the request tenant is that tenant too (the request tenant alone is never
+     *       taken as proof of ownership).</li>
+     * </ul>
+     * Otherwise nothing is recorded for any device. The response is the same
+     * MACHINE_CERT_NOT_ENROLLED either way; the thumbprint is never written to the audit.
+     */
+    private static boolean isPresentedCertificate(EndpointMachineCert record, MachineCertExtractor.ParsedCert presented) {
+        return record.getCertThumbprint() != null
+                && presented.thumbprint() != null
+                && record.getCertThumbprint().equalsIgnoreCase(presented.thumbprint())
+                && Objects.equals(record.getSanUri(), presented.sanUri());
+    }
+
+    private void auditIfRevokedCert(MachineCertExtractor.ParsedCert presented, UUID requestTenantId) {
+        if (revokedAccessAuditor == null || presented.thumbprint() == null) {
+            return;
+        }
+        try {
+            List<EndpointMachineCert> matches = certRepository
+                    .findBySanUriAndCertThumbprintAndRevokedAtIsNotNull(presented.sanUri(), presented.thumbprint());
+            if (matches.isEmpty()) {
+                return;
+            }
+            EndpointMachineCert first = matches.get(0);
+            EndpointDevice device = first.getDevice();
+            if (device == null || device.getId() == null || first.getTenantId() == null) {
+                return;
+            }
+            for (EndpointMachineCert m : matches) {
+                if (m.getDevice() == null || !device.getId().equals(m.getDevice().getId())
+                        || !first.getTenantId().equals(m.getTenantId())) {
+                    return;   // ambiguous binding
+                }
+            }
+            if (!first.getTenantId().equals(device.getTenantId()) || !first.getTenantId().equals(requestTenantId)) {
+                return;       // inconsistent certificate / device / request tenant
+            }
+            revokedAccessAuditor.markAttempt(device, "machine-cert", "MACHINE_CERT_REVOKED");
+        } catch (RuntimeException ignored) {
+            // the lookup is best effort; the rejection is unchanged
+        }
+    }
+
     private void recordFailure(UUID tenantId,
                                 MachineCertExtractor.ParsedCert parsed,
                                 String reason,

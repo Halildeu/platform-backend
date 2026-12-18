@@ -149,6 +149,52 @@ public interface EndpointDeviceRepository extends JpaRepository<EndpointDevice, 
             @Param("orgId") UUID orgId, @Param("statuses") Collection<DeviceStatus> statuses);
 
     /**
+     * BE-014 — devices the staleness reconciler would demote, oldest first. Read without
+     * a lock; each one is then demoted by {@link #demoteStaleDevice}, which re-checks the
+     * same condition, so a device refreshed in between is simply left alone.
+     */
+    @Query("""
+            select d.id as id, d.tenantId as tenantId, d.lastSeenAt as lastSeenAt
+              from EndpointDevice d
+             where d.status = :fromStatus
+               and d.lastSeenAt is not null
+               and d.lastSeenAt < :threshold
+             order by d.lastSeenAt asc, d.id asc
+            """)
+    List<StaleDeviceCandidate> findStaleDeviceCandidates(@Param("fromStatus") DeviceStatus fromStatus,
+                                                         @Param("threshold") Instant threshold);
+
+    /** Identity and last heartbeat of a device the reconciler may demote. */
+    interface StaleDeviceCandidate {
+        UUID getId();
+
+        UUID getTenantId();
+
+        Instant getLastSeenAt();
+    }
+
+    /**
+     * BE-014 — the per-device form of {@link #demoteStaleDevices}: the same conditions and
+     * the same {@code version} bump (gitops#2802 F1), for one device. Returns 1 only when
+     * this statement made the transition, so the caller can audit exactly the real
+     * transitions; a poll or heartbeat that refreshed the row first makes it return 0.
+     */
+    @Modifying(flushAutomatically = true, clearAutomatically = true)
+    @Query("""
+            update EndpointDevice d
+               set d.status = :toStatus,
+                   d.version = d.version + 1
+             where d.id = :deviceId
+               and d.status = :fromStatus
+               and d.lastSeenAt is not null
+               and d.lastSeenAt < :threshold
+            """)
+    int demoteStaleDevice(@Param("deviceId") UUID deviceId,
+                          @Param("fromStatus") DeviceStatus fromStatus,
+                          @Param("toStatus") DeviceStatus toStatus,
+                          @Param("threshold") Instant threshold);
+
+    /**
      * Faz 22.6 #2290 — device-staleness reconciler bulk transition. System-scoped
      * (cross-tenant; the reconciler is a background job, not an org-scoped read):
      * a device whose heartbeat lane silently breaks — or that is genuinely offline —

@@ -6,6 +6,7 @@ import com.example.endpointadmin.model.EndpointDeviceCredential;
 import com.example.endpointadmin.model.EndpointRequestNonce;
 import com.example.endpointadmin.repository.EndpointDeviceCredentialRepository;
 import com.example.endpointadmin.repository.EndpointRequestNonceRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
@@ -40,6 +41,14 @@ public class HmacDeviceCredentialProvider implements DeviceCredentialProvider {
         this.nonceTtl = Duration.ofSeconds(Math.max(60L, nonceTtlSeconds));
     }
 
+    /** BE-014 — optional, so hand-built providers (tests) keep working unchanged. */
+    private RevokedAgentAccessAuditor revokedAccessAuditor;
+
+    @Autowired(required = false)
+    public void setRevokedAgentAccessAuditor(RevokedAgentAccessAuditor revokedAccessAuditor) {
+        this.revokedAccessAuditor = revokedAccessAuditor;
+    }
+
     @Override
     public String providerId() {
         return "hmac-sha256";
@@ -53,7 +62,10 @@ public class HmacDeviceCredentialProvider implements DeviceCredentialProvider {
         validateTimestamp(request.requestTimestamp(), now);
 
         EndpointDeviceCredential credential = credentialRepository.findByCredentialKeyIdAndActiveTrue(request.keyId())
-                .orElseThrow(() -> unauthorized("DEVICE_CREDENTIAL_NOT_FOUND", "Device credential was not found."));
+                .orElseThrow(() -> {
+                    auditIfInactiveCredential(request.keyId());
+                    return unauthorized("DEVICE_CREDENTIAL_NOT_FOUND", "Device credential was not found.");
+                });
 
         // Codex 019ea789 must-fix: a DECOMMISSIONED device's credential is
         // treated as inactive at the auth layer (no hard revoke -> the credential
@@ -62,6 +74,9 @@ public class HmacDeviceCredentialProvider implements DeviceCredentialProvider {
         // acting; only an admin reactivate revives it.
         if (credential.getDevice() != null
                 && credential.getDevice().getStatus() == DeviceStatus.DECOMMISSIONED) {
+            if (revokedAccessAuditor != null) {
+                revokedAccessAuditor.markAttempt(credential.getDevice(), "hmac", "DEVICE_DECOMMISSIONED");
+            }
             throw unauthorized("DEVICE_DECOMMISSIONED", "Device is decommissioned.");
         }
 
@@ -87,6 +102,24 @@ public class HmacDeviceCredentialProvider implements DeviceCredentialProvider {
                 credential.getId().toString(),
                 now
         );
+    }
+
+    /**
+     * BE-014 — a key id that matches a known but inactive credential is a revoked-identity
+     * attempt; an unknown key id is not audited (it cannot be tied to a tenant). The response
+     * is the same DEVICE_CREDENTIAL_NOT_FOUND either way.
+     */
+    private void auditIfInactiveCredential(String keyId) {
+        if (revokedAccessAuditor == null) {
+            return;
+        }
+        try {
+            credentialRepository.findByCredentialKeyId(keyId)
+                    .filter(c -> !c.isActive())
+                    .ifPresent(c -> revokedAccessAuditor.markAttempt(c.getDevice(), "hmac", "CREDENTIAL_INACTIVE"));
+        } catch (RuntimeException ignored) {
+            // the lookup is best effort; the rejection below is unchanged
+        }
     }
 
     private void validateRequestShape(DeviceCredentialRequest request) {
