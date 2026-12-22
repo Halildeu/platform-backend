@@ -12,6 +12,7 @@ import com.example.endpointadmin.model.CatalogSilentArgsPolicy;
 import com.example.endpointadmin.model.CatalogSourceTrust;
 import com.example.endpointadmin.model.CatalogSourceType;
 import com.example.endpointadmin.model.CatalogVersionPolicyType;
+import com.example.endpointadmin.model.EndpointSoftwareCatalogItem;
 import com.example.endpointadmin.security.AdminTenantContext;
 import com.example.endpointadmin.security.TenantContextResolver;
 import com.example.endpointadmin.service.EndpointSoftwareCatalogService;
@@ -23,6 +24,7 @@ import org.springframework.data.domain.PageImpl;
 import org.springframework.http.HttpStatus;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -86,6 +88,42 @@ class AdminEndpointSoftwareCatalogControllerTest {
                 .andExpect(jsonPath("$.content[0].status").value("DRAFT"))
                 .andExpect(jsonPath("$.content[0].provider").value("WINGET"))
                 .andExpect(jsonPath("$.content[0].enabled").value(false));
+    }
+
+    @Test
+    void listCatalogItemsEmitsUninstallSupportedAsBooleanForEveryRow() throws Exception {
+        // web#922: the device drawer hides its uninstall button only when the wire value
+        // is explicitly false, so the field must be present on every row.
+        EndpointSoftwareCatalogItem supported = catalogItem("be026-smoke-7zip-registry");
+        supported.setUninstallSupported(true);
+        EndpointSoftwareCatalogItem unsupported = catalogItem(SLUG);
+        unsupported.setUninstallSupported(false);
+        EndpointSoftwareCatalogItem neverConfigured = catalogItem("vlc-winget-stable");
+
+        AdminTenantContext context = adminContext();
+        when(tenantContextResolver.resolveRequired()).thenReturn(context);
+        when(catalogService.listCatalogItems(eq(context), eq((CatalogItemStatus) null), eq((Boolean) null), any()))
+                .thenReturn(new PageImpl<>(List.of(
+                        AdminCatalogItemSummary.from(supported),
+                        AdminCatalogItemSummary.from(unsupported),
+                        AdminCatalogItemSummary.from(neverConfigured))));
+
+        mockMvc.perform(get("/api/v1/admin/endpoint-software-catalog"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[0].uninstallSupported").value(true))
+                .andExpect(jsonPath("$.content[1].uninstallSupported").value(false))
+                .andExpect(jsonPath("$.content[2].uninstallSupported").value(false))
+                // Existing summary fields stay as they were (additive change).
+                .andExpect(jsonPath("$.content[1].id").value(ITEM_ID.toString()))
+                .andExpect(jsonPath("$.content[1].catalogItemId").value(SLUG))
+                .andExpect(jsonPath("$.content[1].status").value("APPROVED"))
+                .andExpect(jsonPath("$.content[1].provider").value("WINGET"))
+                .andExpect(jsonPath("$.content[1].packageId").value("7zip.7zip"))
+                .andExpect(jsonPath("$.content[1].displayName").value("7-Zip"))
+                .andExpect(jsonPath("$.content[1].publisher").value("Igor Pavlov"))
+                .andExpect(jsonPath("$.content[1].riskTier").value("LOW"))
+                .andExpect(jsonPath("$.content[1].enabled").value(true))
+                .andExpect(jsonPath("$.content[1].lastUpdatedAt").value("2026-05-27T10:00:00Z"));
     }
 
     @Test
@@ -362,6 +400,22 @@ class AdminEndpointSoftwareCatalogControllerTest {
                 """.formatted(SLUG);
     }
 
+    private EndpointSoftwareCatalogItem catalogItem(String slug) {
+        EndpointSoftwareCatalogItem item = new EndpointSoftwareCatalogItem();
+        // Persistence-managed columns have no setter.
+        ReflectionTestUtils.setField(item, "id", ITEM_ID);
+        ReflectionTestUtils.setField(item, "lastUpdatedAt", Instant.parse("2026-05-27T10:00:00Z"));
+        item.setCatalogItemId(slug);
+        item.setStatus(CatalogItemStatus.APPROVED);
+        item.setProvider(CatalogProvider.WINGET);
+        item.setPackageId("7zip.7zip");
+        item.setDisplayName("7-Zip");
+        item.setPublisher("Igor Pavlov");
+        item.setRiskTier(CatalogRiskTier.LOW);
+        item.setEnabled(true);
+        return item;
+    }
+
     private AdminCatalogItemSummary summary() {
         return new AdminCatalogItemSummary(
                 ITEM_ID,
@@ -373,7 +427,8 @@ class AdminEndpointSoftwareCatalogControllerTest {
                 "Igor Pavlov",
                 CatalogRiskTier.LOW,
                 false,
-                Instant.parse("2026-05-27T10:00:00Z")
+                Instant.parse("2026-05-27T10:00:00Z"),
+                false
         );
     }
 

@@ -16,6 +16,10 @@ import java.util.UUID;
  * <p>Avoids returning the full detection rule / version policy / silent args
  * payload on list responses; clients fetch a single item by
  * {@code catalogItemId} for the full {@link AdminCatalogItemResponse}.
+ *
+ * <p>{@code uninstallSupported} is the managed-uninstall opt-in flag. It is a
+ * display hint so clients can hide the uninstall action; the propose endpoint
+ * stays the authoritative gate (422 when the flag is off).
  */
 public record AdminCatalogItemSummary(
         UUID id,
@@ -27,7 +31,8 @@ public record AdminCatalogItemSummary(
         String publisher,
         CatalogRiskTier riskTier,
         boolean enabled,
-        Instant lastUpdatedAt
+        Instant lastUpdatedAt,
+        boolean uninstallSupported
 ) {
 
     public static AdminCatalogItemSummary from(EndpointSoftwareCatalogItem item) {
@@ -41,7 +46,8 @@ public record AdminCatalogItemSummary(
                 item.getPublisher(),
                 item.getRiskTier(),
                 item.isEnabled(),
-                item.getLastUpdatedAt()
+                item.getLastUpdatedAt(),
+                item.isUninstallSupported()
         );
     }
 }
