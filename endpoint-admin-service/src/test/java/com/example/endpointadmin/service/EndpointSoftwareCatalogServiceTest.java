@@ -15,6 +15,7 @@ import com.example.endpointadmin.model.CatalogSourceTrust;
 import com.example.endpointadmin.model.CatalogSourceType;
 import com.example.endpointadmin.model.CatalogVersionPolicyType;
 import com.example.endpointadmin.model.EndpointAuditEvent;
+import com.example.endpointadmin.model.EndpointSoftwareCatalogItem;
 import com.example.endpointadmin.repository.EndpointAuditEventRepository;
 import com.example.endpointadmin.security.AdminTenantContext;
 import com.example.endpointadmin.testsupport.IsolatedH2DataJpaTest;
@@ -35,6 +36,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /**
  * BE-020 — Approved Software Catalog admin service tests (Faz 22.5.3).
@@ -379,6 +381,38 @@ class EndpointSoftwareCatalogServiceTest {
         assertThat(disabledOnly.getTotalElements()).isEqualTo(1);
         assertThat(disabledOnly.getContent().get(0).catalogItemId())
                 .isEqualTo(draft.catalogItemId());
+    }
+
+    @Test
+    void listCatalogItemsReportsPersistedUninstallSupportPerRow() {
+        // web#922: two approved rows with the same display name, only one of
+        // them opted in to managed uninstall; a freshly created item keeps the
+        // column default (false).
+        for (String slug : List.of("7zip-uninstall-off", "7zip-uninstall-on")) {
+            catalogService.createCatalogItem(
+                    context(TENANT_A, SUBJECT_ALICE), sevenZipRequest(slug));
+            catalogService.approveCatalogItem(context(TENANT_A, SUBJECT_BOB), slug);
+        }
+        flushAndClear();
+        entityManager.getEntityManager()
+                .createQuery("select i from EndpointSoftwareCatalogItem i "
+                        + "where i.tenantId = :tenant and i.catalogItemId = :slug",
+                        EndpointSoftwareCatalogItem.class)
+                .setParameter("tenant", TENANT_A)
+                .setParameter("slug", "7zip-uninstall-on")
+                .getSingleResult()
+                .setUninstallSupported(true);
+        flushAndClear();
+
+        var rows = catalogService.listCatalogItems(
+                context(TENANT_A, SUBJECT_ALICE),
+                CatalogItemStatus.APPROVED, true, PageRequest.of(0, 10)).getContent();
+
+        assertThat(rows)
+                .extracting("catalogItemId", "uninstallSupported")
+                .containsExactlyInAnyOrder(
+                        tuple("7zip-uninstall-off", false),
+                        tuple("7zip-uninstall-on", true));
     }
 
     @Test
