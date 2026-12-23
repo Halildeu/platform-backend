@@ -86,6 +86,11 @@ public class EndpointAuditService {
         event.setEventHashAlg(AuditChainSupport.HASH_ALGORITHM);
         event.setEventHashVersion(AuditChainSupport.HASH_VERSION);
 
+        // BE-016: refuse values jsonb would give back differently (before any lock or write).
+        AuditChainSupport.requireRoundTripSafeValues("metadata", event.getMetadata());
+        AuditChainSupport.requireRoundTripSafeValues("before_state", event.getBeforeState());
+        AuditChainSupport.requireRoundTripSafeValues("after_state", event.getAfterState());
+
         // BE-016: lock the tenant chain BEFORE the chain-order timestamp is
         // assigned, so the timestamp ordering matches the lock-serialized
         // write order (Codex P1-1).
