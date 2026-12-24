@@ -1,6 +1,7 @@
 package com.example.endpointadmin.service;
 
 import com.example.endpointadmin.config.ConditionalOnPrimaryEndpointPlane;
+import com.example.endpointadmin.audit.CommandReceiptEvidence;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResponse;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResultRequest;
 import com.example.endpointadmin.model.CommandResultStatus;
@@ -85,6 +86,7 @@ public class EndpointAgentCommandService {
     private final UninstallEvidencePayloadPolicy uninstallEvidencePayloadPolicy;
     private final EndpointUninstallAuditService uninstallAuditService;
     private final EndpointCommandSecretService commandSecretService;
+    private final EndpointAuditService auditService;
     private final org.springframework.context.ApplicationEventPublisher eventPublisher;
     private final EndpointAgentCommandMetrics commandMetrics;
     private final Clock clock;
@@ -133,6 +135,7 @@ public class EndpointAgentCommandService {
                                        UninstallEvidencePayloadPolicy uninstallEvidencePayloadPolicy,
                                        EndpointUninstallAuditService uninstallAuditService,
                                        EndpointCommandSecretService commandSecretService,
+                                       EndpointAuditService auditService,
                                        org.springframework.context.ApplicationEventPublisher eventPublisher,
                                        EndpointAgentCommandMetrics commandMetrics,
                                        Clock clock,
@@ -164,6 +167,7 @@ public class EndpointAgentCommandService {
         this.uninstallEvidencePayloadPolicy = uninstallEvidencePayloadPolicy;
         this.uninstallAuditService = uninstallAuditService;
         this.commandSecretService = commandSecretService;
+        this.auditService = auditService;
         this.eventPublisher = eventPublisher;
         this.commandMetrics = commandMetrics;
         this.clock = clock;
@@ -200,6 +204,8 @@ public class EndpointAgentCommandService {
 
         String claimId = UUID.randomUUID().toString();
         Instant claimExpiresAt = now.plus(claimTtl);
+        CommandStatus previousStatus = command.getStatus();
+        String previousClaimId = trimToNull(command.getLockedBy());
         command.setStatus(CommandStatus.DELIVERED);
         command.setLockedBy(claimId);
         command.setLockedUntil(claimExpiresAt);
@@ -209,7 +215,13 @@ public class EndpointAgentCommandService {
         }
         commandRepository.saveAndFlush(command);
 
-        return Optional.of(toResponse(command, claimId, claimExpiresAt));
+        AgentCommandResponse response = toResponse(command, claimId, claimExpiresAt);
+        // AUDIT-002: the claim is handed out here; the agent's receipt is only
+        // known once a result comes back under this claim id.
+        recordAgentExchange(command, "ENDPOINT_COMMAND_CLAIM_ISSUED", "ISSUE_COMMAND_CLAIM",
+                CommandReceiptEvidence.forClaim(command, claimId, previousClaimId, claimExpiresAt),
+                previousStatus);
+        return Optional.of(response);
     }
 
     private boolean installThrottleSaturated(EndpointCommand candidate, Instant now) {
@@ -434,6 +446,7 @@ public class EndpointAgentCommandService {
         }
 
         Instant now = Instant.now(clock);
+        CommandStatus previousStatus = command.getStatus();
         EndpointCommandResult result = new EndpointCommandResult();
         result.setTenantId(command.getTenantId());
         result.setCommand(command);
@@ -634,6 +647,17 @@ public class EndpointAgentCommandService {
                     command, result, request, effectiveDetails, now);
         }
 
+        // AUDIT-002: install and uninstall already chain their own result event
+        // above and carry the same evidence there; every other type gets one here.
+        if (command.getCommandType() != CommandType.INSTALL_SOFTWARE
+                && command.getCommandType() != CommandType.UNINSTALL_SOFTWARE
+                && isTerminalResult(request.status())) {
+            recordAgentExchange(command, "ENDPOINT_COMMAND_RESULT_RECORDED", "RECORD_COMMAND_RESULT",
+                    CommandReceiptEvidence.forResult(command, request.claimId(), result,
+                            request.startedAt(), request.finishedAt()),
+                    previousStatus);
+        }
+
         if (isTerminalResult(request.status())) {
             commandSecretService.clearIfTerminal(command);
 
@@ -661,6 +685,7 @@ public class EndpointAgentCommandService {
                                     AgentCommandResultRequest request,
                                     String reason) {
         Instant now = Instant.now(clock);
+        CommandStatus previousStatus = command.getStatus();
         if (request != null && request.startedAt() != null) {
             command.setStartedAt(request.startedAt());
         } else if (command.getStartedAt() == null) {
@@ -674,7 +699,29 @@ public class EndpointAgentCommandService {
         command.setLockedBy(null);
         command.setLockedUntil(null);
         commandRepository.saveAndFlush(command);
+        recordAgentExchange(command, "ENDPOINT_COMMAND_RESULT_REJECTED", "REJECT_COMMAND_RESULT",
+                CommandReceiptEvidence.forRejectedResult(command, request.claimId(), request.status().name()),
+                previousStatus);
         commandSecretService.clearIfTerminal(command);
+    }
+
+    /** The device is the performer; the requesting admin is in the evidence. */
+    private void recordAgentExchange(EndpointCommand command,
+                                     String eventType,
+                                     String action,
+                                     Map<String, Object> evidence,
+                                     CommandStatus previousStatus) {
+        auditService.record(
+                command.getTenantId(),
+                command.getDevice(),
+                command,
+                eventType,
+                action,
+                command.getDevice().getId().toString(),
+                command.getIdempotencyKey(),
+                evidence,
+                Map.of("status", previousStatus.name()),
+                Map.of("status", command.getStatus().name()));
     }
 
     private String boundedResultRejectError(String reason) {

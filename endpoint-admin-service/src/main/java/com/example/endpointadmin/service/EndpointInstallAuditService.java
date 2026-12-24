@@ -1,5 +1,6 @@
 package com.example.endpointadmin.service;
 
+import com.example.endpointadmin.audit.CommandReceiptEvidence;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResultRequest;
 import com.example.endpointadmin.model.CommandResultStatus;
 import com.example.endpointadmin.model.CommandType;
@@ -146,7 +147,9 @@ public class EndpointInstallAuditService {
 
         EndpointInstallAudit saved = installAuditRepository.save(audit);
 
-        Map<String, Object> auditMetadata = new LinkedHashMap<>();
+        // AUDIT-002: receipt and result evidence on this event, no second one.
+        Map<String, Object> auditMetadata = CommandReceiptEvidence.forResult(
+                command, request.claimId(), result, request.startedAt(), request.finishedAt());
         auditMetadata.put("auditId", saved.getId().toString());
         auditMetadata.put("catalogItemId", saved.getCatalogItemId().toString());
         auditMetadata.put("catalogPackageId", saved.getCatalogPackageId());

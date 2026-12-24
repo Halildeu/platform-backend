@@ -360,7 +360,10 @@ class EndpointInstallAuditServiceTest {
     }
 
     private static EndpointCommandResult dummyResult() {
-        return new EndpointCommandResult();
+        EndpointCommandResult result = new EndpointCommandResult();
+        result.setCommand(new EndpointCommand());
+        result.setResultStatus(CommandResultStatus.SUCCEEDED);
+        return result;
     }
 
     private static AgentCommandResultRequest submitRequest() {

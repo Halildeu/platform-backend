@@ -135,6 +135,7 @@ class EndpointAgentCommandServiceUninstallBranchTest {
                 uninstallPolicy,
                 uninstallAuditService,
                 commandSecretService,
+                org.mockito.Mockito.mock(EndpointAuditService.class),
                 event -> { },
                 new EndpointAgentCommandMetrics(new SimpleMeterRegistry()),
                 fixed,
