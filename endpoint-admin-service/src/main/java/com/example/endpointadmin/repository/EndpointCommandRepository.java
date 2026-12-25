@@ -93,7 +93,8 @@ public interface EndpointCommandRepository extends JpaRepository<EndpointCommand
      * excluding one. Used by {@code DisplayPolicyApprovalListener} at approval
      * time to supersede a prior approved-queued display-policy command so the
      * agent never has two non-terminal display-policy commands to order
-     * (per-device single-flight, Codex 019ea92f).
+     * (per-device single-flight, Codex 019ea92f). Ordered like
+     * {@link #findClaimCandidatesForDevice}, because both lock what they find.
      */
     @Query("""
             select command.id
@@ -106,6 +107,7 @@ public interface EndpointCommandRepository extends JpaRepository<EndpointCommand
                     com.example.endpointadmin.model.CommandStatus.EXPIRED,
                     com.example.endpointadmin.model.CommandStatus.FAILED,
                     com.example.endpointadmin.model.CommandStatus.SUCCEEDED)
+            order by command.priority asc, command.issuedAt asc
             """)
     List<UUID> findActiveDisplayPolicyCommandIdsForDevice(@Param("deviceId") UUID deviceId,
                                                           @Param("exceptCommandId") UUID exceptCommandId);

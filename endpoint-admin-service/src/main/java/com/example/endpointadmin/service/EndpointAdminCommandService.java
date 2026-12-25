@@ -386,6 +386,26 @@ public class EndpointAdminCommandService {
 
         approvalRepository.saveAndFlush(approval);
         EndpointCommand saved = commandRepository.saveAndFlush(command);
+
+        // #508 (Codex 019ea911 RED-fix) — emit a generic, type-agnostic decision
+        // event so command-type domains can react IN this transaction. The
+        // display-policy listener promotes the approved revision to current ONLY
+        // on APPROVE; a REJECT leaves domain state untouched. A listener
+        // exception rolls THIS approval back atomically (the listener is a
+        // synchronous, MANDATORY-propagation in-tx @EventListener).
+        //
+        // AUDIT-002: published BEFORE the audit write, because the write takes the
+        // tenant chain lock until commit and a listener may still lock other command
+        // rows. A claim and a result hold their command row when they reach the
+        // chain, so command rows come first here too.
+        eventPublisher.publishEvent(new com.example.endpointadmin.event.CommandApprovalDecidedEvent(
+                saved.getId(),
+                saved.getCommandType(),
+                request.decision(),
+                tenantId,
+                saved.getDevice().getId(),
+                decidedBy));
+
         auditService.record(
                 tenantId,
                 saved.getDevice(),
@@ -399,20 +419,6 @@ public class EndpointAdminCommandService {
                 Map.of("status", saved.getStatus().name(),
                         "approvalStatus", saved.getApprovalStatus().name())
         );
-
-        // #508 (Codex 019ea911 RED-fix) — emit a generic, type-agnostic decision
-        // event so command-type domains can react IN this transaction. The
-        // display-policy listener promotes the approved revision to current ONLY
-        // on APPROVE; a REJECT leaves domain state untouched. A listener
-        // exception rolls THIS approval back atomically (the listener is a
-        // synchronous, MANDATORY-propagation in-tx @EventListener).
-        eventPublisher.publishEvent(new com.example.endpointadmin.event.CommandApprovalDecidedEvent(
-                saved.getId(),
-                saved.getCommandType(),
-                request.decision(),
-                tenantId,
-                saved.getDevice().getId(),
-                decidedBy));
 
         return toDto(saved);
     }

@@ -1,6 +1,7 @@
 package com.example.endpointadmin.service;
 
 import com.example.endpointadmin.config.ConditionalOnPrimaryEndpointPlane;
+import com.example.endpointadmin.audit.AuditChainLock;
 import com.example.endpointadmin.audit.CommandReceiptEvidence;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResponse;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResultRequest;
@@ -87,6 +88,7 @@ public class EndpointAgentCommandService {
     private final EndpointUninstallAuditService uninstallAuditService;
     private final EndpointCommandSecretService commandSecretService;
     private final EndpointAuditService auditService;
+    private final AuditChainLock auditChainLock;
     private final org.springframework.context.ApplicationEventPublisher eventPublisher;
     private final EndpointAgentCommandMetrics commandMetrics;
     private final Clock clock;
@@ -136,6 +138,7 @@ public class EndpointAgentCommandService {
                                        EndpointUninstallAuditService uninstallAuditService,
                                        EndpointCommandSecretService commandSecretService,
                                        EndpointAuditService auditService,
+                                       AuditChainLock auditChainLock,
                                        org.springframework.context.ApplicationEventPublisher eventPublisher,
                                        EndpointAgentCommandMetrics commandMetrics,
                                        Clock clock,
@@ -168,6 +171,7 @@ public class EndpointAgentCommandService {
         this.uninstallAuditService = uninstallAuditService;
         this.commandSecretService = commandSecretService;
         this.auditService = auditService;
+        this.auditChainLock = auditChainLock;
         this.eventPublisher = eventPublisher;
         this.commandMetrics = commandMetrics;
         this.clock = clock;
@@ -243,6 +247,10 @@ public class EndpointAgentCommandService {
                              UUID commandId,
                              AgentCommandResultRequest request) {
         UUID deviceId = resolveDeviceId(principal);
+        // AUDIT-002: a refused result is now audited too, and every audited result
+        // references the device after it locked the command. A decommission holds the
+        // device and then wants the command, so the device reference comes first.
+        auditChainLock.lockDeviceReference(deviceId);
         EndpointCommand command = commandRepository.findByIdAndDeviceIdForUpdate(commandId, deviceId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Endpoint command not found."));
 

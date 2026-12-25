@@ -158,6 +158,7 @@ class EndpointAgentCommandServiceInstallBranchTest {
                 uninstallAuditService,
                 commandSecretService,
                 org.mockito.Mockito.mock(EndpointAuditService.class),
+                new com.example.endpointadmin.audit.NoOpAuditChainLock(),
                 event -> { },
                 new EndpointAgentCommandMetrics(new SimpleMeterRegistry()),
                 fixed,

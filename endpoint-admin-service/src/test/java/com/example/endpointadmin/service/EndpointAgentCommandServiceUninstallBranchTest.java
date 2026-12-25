@@ -138,6 +138,7 @@ class EndpointAgentCommandServiceUninstallBranchTest {
                 uninstallAuditService,
                 commandSecretService,
                 auditService,
+                new com.example.endpointadmin.audit.NoOpAuditChainLock(),
                 event -> { },
                 new EndpointAgentCommandMetrics(new SimpleMeterRegistry()),
                 fixed,
