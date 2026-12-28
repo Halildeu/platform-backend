@@ -96,4 +96,8 @@ public interface EndpointUninstallRequestRepository
 
     List<EndpointUninstallRequest>
         findByTenantIdAndState(UUID tenantId, UninstallRequestState state);
+
+    /** AUDIT-002: the request a dispatched command came from. */
+    List<EndpointUninstallRequest> findByTenantIdAndDeviceIdAndCommandId(
+            UUID tenantId, UUID deviceId, UUID commandId);
 }

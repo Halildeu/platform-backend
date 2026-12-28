@@ -5,14 +5,19 @@ import com.example.endpointadmin.audit.AuditChainLock;
 import com.example.endpointadmin.audit.CommandReceiptEvidence;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResponse;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResultRequest;
+import com.example.endpointadmin.model.ApprovalStatus;
 import com.example.endpointadmin.model.CommandResultStatus;
 import com.example.endpointadmin.model.CommandStatus;
 import com.example.endpointadmin.model.CommandType;
 import com.example.endpointadmin.model.DeviceStatus;
 import com.example.endpointadmin.model.EndpointCommand;
+import com.example.endpointadmin.model.EndpointCommandApproval;
 import com.example.endpointadmin.model.EndpointCommandResult;
 import com.example.endpointadmin.repository.EndpointCommandRepository;
+import com.example.endpointadmin.repository.EndpointBackupDryrunRequestRepository;
+import com.example.endpointadmin.repository.EndpointCommandApprovalRepository;
 import com.example.endpointadmin.repository.EndpointCommandResultRepository;
+import com.example.endpointadmin.repository.EndpointUninstallRequestRepository;
 import com.example.endpointadmin.security.DeviceCredentialException;
 import com.example.endpointadmin.security.DeviceCredentialResult;
 import com.example.endpointadmin.security.DeviceHealthPayloadPolicy;
@@ -89,6 +94,9 @@ public class EndpointAgentCommandService {
     private final EndpointCommandSecretService commandSecretService;
     private final EndpointAuditService auditService;
     private final AuditChainLock auditChainLock;
+    private final EndpointCommandApprovalRepository approvalRepository;
+    private final EndpointUninstallRequestRepository uninstallRequestRepository;
+    private final EndpointBackupDryrunRequestRepository dryrunRequestRepository;
     private final org.springframework.context.ApplicationEventPublisher eventPublisher;
     private final EndpointAgentCommandMetrics commandMetrics;
     private final Clock clock;
@@ -139,6 +147,9 @@ public class EndpointAgentCommandService {
                                        EndpointCommandSecretService commandSecretService,
                                        EndpointAuditService auditService,
                                        AuditChainLock auditChainLock,
+                                       EndpointCommandApprovalRepository approvalRepository,
+                                       EndpointUninstallRequestRepository uninstallRequestRepository,
+                                       EndpointBackupDryrunRequestRepository dryrunRequestRepository,
                                        org.springframework.context.ApplicationEventPublisher eventPublisher,
                                        EndpointAgentCommandMetrics commandMetrics,
                                        Clock clock,
@@ -172,6 +183,9 @@ public class EndpointAgentCommandService {
         this.commandSecretService = commandSecretService;
         this.auditService = auditService;
         this.auditChainLock = auditChainLock;
+        this.approvalRepository = approvalRepository;
+        this.uninstallRequestRepository = uninstallRequestRepository;
+        this.dryrunRequestRepository = dryrunRequestRepository;
         this.eventPublisher = eventPublisher;
         this.commandMetrics = commandMetrics;
         this.clock = clock;
@@ -223,7 +237,7 @@ public class EndpointAgentCommandService {
         // AUDIT-002: the claim is handed out here; the agent's receipt is only
         // known once a result comes back under this claim id.
         recordAgentExchange(command, "ENDPOINT_COMMAND_CLAIM_ISSUED", "ISSUE_COMMAND_CLAIM",
-                CommandReceiptEvidence.forClaim(command, claimId, previousClaimId, claimExpiresAt),
+                CommandReceiptEvidence.forClaim(command, partiesOf(command), claimId, previousClaimId, claimExpiresAt),
                 previousStatus);
         return Optional.of(response);
     }
@@ -661,7 +675,7 @@ public class EndpointAgentCommandService {
                 && command.getCommandType() != CommandType.UNINSTALL_SOFTWARE
                 && isTerminalResult(request.status())) {
             recordAgentExchange(command, "ENDPOINT_COMMAND_RESULT_RECORDED", "RECORD_COMMAND_RESULT",
-                    CommandReceiptEvidence.forResult(command, request.claimId(), result,
+                    CommandReceiptEvidence.forResult(command, partiesOf(command), request.claimId(), result,
                             request.startedAt(), request.finishedAt()),
                     previousStatus);
         }
@@ -708,12 +722,44 @@ public class EndpointAgentCommandService {
         command.setLockedUntil(null);
         commandRepository.saveAndFlush(command);
         recordAgentExchange(command, "ENDPOINT_COMMAND_RESULT_REJECTED", "REJECT_COMMAND_RESULT",
-                CommandReceiptEvidence.forRejectedResult(command, request.claimId(), request.status().name()),
+                CommandReceiptEvidence.forRejectedResult(command, partiesOf(command), request.claimId(),
+                        request.status().name()),
                 previousStatus);
         commandSecretService.clearIfTerminal(command);
     }
 
-    /** The device is the performer; the requesting admin is in the evidence. */
+    /**
+     * Uninstall and backup dry run are issued by whoever approved a separate
+     * request, so their requester is read from that request, and only if exactly
+     * one names this command. Every other command is issued by its requester.
+     */
+    private CommandReceiptEvidence.Parties partiesOf(EndpointCommand command) {
+        UUID tenantId = command.getTenantId();
+        UUID deviceId = command.getDevice().getId();
+        if (command.getCommandType() == CommandType.UNINSTALL_SOFTWARE) {
+            var requests = uninstallRequestRepository
+                    .findByTenantIdAndDeviceIdAndCommandId(tenantId, deviceId, command.getId());
+            return requests.size() == 1
+                    ? CommandReceiptEvidence.Parties.ofRequest(command,
+                            requests.get(0).getCreatedBy(), requests.get(0).getApprovedBy())
+                    : CommandReceiptEvidence.Parties.ofRequest(command, null, null);
+        }
+        if (command.getCommandType() == CommandType.COLLECT_BACKUP_DRYRUN) {
+            var requests = dryrunRequestRepository
+                    .findByTenantIdAndDeviceIdAndCommandId(tenantId, deviceId, command.getId());
+            return requests.size() == 1
+                    ? CommandReceiptEvidence.Parties.ofRequest(command,
+                            requests.get(0).getCreatedBy(), requests.get(0).getApprovedBy())
+                    : CommandReceiptEvidence.Parties.ofRequest(command, null, null);
+        }
+        String approvedBy = command.getApprovalStatus() != ApprovalStatus.APPROVED ? null
+                : approvalRepository.findByCommandId(command.getId())
+                        .map(EndpointCommandApproval::getDecidedBySubject)
+                        .orElse(null);
+        return CommandReceiptEvidence.Parties.ofIssuedCommand(command, approvedBy);
+    }
+
+    /** The device is the performer; the people are in the evidence. */
     private void recordAgentExchange(EndpointCommand command,
                                      String eventType,
                                      String action,

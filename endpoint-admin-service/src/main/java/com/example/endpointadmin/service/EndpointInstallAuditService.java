@@ -149,7 +149,8 @@ public class EndpointInstallAuditService {
 
         // AUDIT-002: receipt and result evidence on this event, no second one.
         Map<String, Object> auditMetadata = CommandReceiptEvidence.forResult(
-                command, request.claimId(), result, request.startedAt(), request.finishedAt());
+                command, CommandReceiptEvidence.Parties.ofIssuedCommand(command, null),
+                request.claimId(), result, request.startedAt(), request.finishedAt());
         auditMetadata.put("auditId", saved.getId().toString());
         auditMetadata.put("catalogItemId", saved.getCatalogItemId().toString());
         auditMetadata.put("catalogPackageId", saved.getCatalogPackageId());

@@ -144,7 +144,9 @@ class CommandReceiptAuditTest {
         EndpointAuditEvent event = events.get(0);
         assertThat(event.getMetadata()).isEqualTo(Map.of(
                 "commandType", "LOCK_USER_LOGIN",
+                "requesterSource", "COMMAND_ISSUER",
                 "requestedBy", "requesting-admin",
+                "commandIssuedBy", "requesting-admin",
                 "claimId", claim.claimId(),
                 "attemptNumber", 1,
                 "agentReceipt", "NOT_CONFIRMED",
@@ -176,7 +178,9 @@ class CommandReceiptAuditTest {
         EndpointAuditEvent event = events.get(1);
         assertThat(event.getMetadata()).isEqualTo(Map.ofEntries(
                 Map.entry("commandType", "LOCK_USER_LOGIN"),
+                Map.entry("requesterSource", "COMMAND_ISSUER"),
                 Map.entry("requestedBy", "requesting-admin"),
+                Map.entry("commandIssuedBy", "requesting-admin"),
                 Map.entry("claimId", claim.claimId()),
                 Map.entry("attemptNumber", 1),
                 Map.entry("agentReceipt", "CONFIRMED_BY_RESULT"),
@@ -242,7 +246,8 @@ class CommandReceiptAuditTest {
         assertThat(events).extracting(EndpointAuditEvent::getEventType).containsExactly(CLAIM, REJECTED);
         assertThat(events.get(1).getMetadata()).isEqualTo(Map.of(
                 "commandType", "COLLECT_BACKUP_DRYRUN",
-                "requestedBy", "requesting-admin",
+                "requesterSource", "NOT_DETERMINED",
+                "commandIssuedBy", "requesting-admin",
                 "claimId", claim.claimId(),
                 "attemptNumber", 1,
                 "agentReceipt", "CONFIRMED_BY_RESULT",

@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -43,10 +44,61 @@ public final class CommandReceiptEvidence {
     private CommandReceiptEvidence() {
     }
 
+    /**
+     * The people behind a command; the device that runs it is the event's
+     * performer. A command made by approving a separate request carries the
+     * approver as its issuer, so the requester has to come from that request.
+     * Somebody who is not known is left out, never filled in from another role.
+     */
+    public record Parties(String requestedBy, String requesterSource, String approvedBy, String issuedBy) {
+
+        static final String COMMAND_ISSUER = "COMMAND_ISSUER";
+        static final String REQUEST_RECORD = "REQUEST_RECORD";
+        static final String NOT_DETERMINED = "NOT_DETERMINED";
+
+        /** What the services store when the call carried no subject; it names nobody. */
+        private static final Set<String> NOBODY = Set.of("unknown-admin", "system");
+
+        public Parties {
+            requestedBy = named(requestedBy);
+            requesterSource = requestedBy == null ? NOT_DETERMINED : requesterSource;
+            approvedBy = named(approvedBy);
+            issuedBy = named(issuedBy);
+        }
+
+        /** The issuer asked for the command itself; {@code approvedBy} is null if nobody had to approve. */
+        public static Parties ofIssuedCommand(EndpointCommand command, String approvedBy) {
+            return new Parties(command.getIssuedBySubject(), COMMAND_ISSUER, approvedBy,
+                    command.getIssuedBySubject());
+        }
+
+        /** The command was made from a request; both are null if that request was not found. */
+        public static Parties ofRequest(EndpointCommand command, String requestedBy, String approvedBy) {
+            return new Parties(requestedBy, REQUEST_RECORD, approvedBy, command.getIssuedBySubject());
+        }
+
+        private void writeTo(Map<String, Object> evidence) {
+            evidence.put("requesterSource", requesterSource);
+            putIfKnown(evidence, "requestedBy", requestedBy);
+            putIfKnown(evidence, "approvedBy", approvedBy);
+            putIfKnown(evidence, "commandIssuedBy", issuedBy);
+        }
+
+        private static void putIfKnown(Map<String, Object> evidence, String key, String subject) {
+            if (subject != null) {
+                evidence.put(key, subject);
+            }
+        }
+
+        private static String named(String subject) {
+            return subject == null || subject.isBlank() || NOBODY.contains(subject) ? null : subject;
+        }
+    }
+
     /** A claim was handed out; whether the agent got it is not known. */
-    public static Map<String, Object> forClaim(EndpointCommand command, String claimId,
+    public static Map<String, Object> forClaim(EndpointCommand command, Parties parties, String claimId,
                                                String previousClaimId, Instant claimExpiresAt) {
-        Map<String, Object> evidence = base(command, claimId, NOT_CONFIRMED);
+        Map<String, Object> evidence = base(command, parties, claimId, NOT_CONFIRMED);
         if (previousClaimId != null) {
             evidence.put("previousClaimId", previousClaimId);
         }
@@ -55,19 +107,19 @@ public final class CommandReceiptEvidence {
     }
 
     /** The agent answered under its claim, but the answer was refused and is not stored. */
-    public static Map<String, Object> forRejectedResult(EndpointCommand command, String claimId,
+    public static Map<String, Object> forRejectedResult(EndpointCommand command, Parties parties, String claimId,
                                                         String agentResultStatus) {
-        Map<String, Object> evidence = base(command, claimId, CONFIRMED_BY_RESULT);
+        Map<String, Object> evidence = base(command, parties, claimId, CONFIRMED_BY_RESULT);
         evidence.put("agentResultStatus", agentResultStatus);
         return evidence;
     }
 
     /** The agent answered under its claim and {@code result} is the stored answer. */
-    public static Map<String, Object> forResult(EndpointCommand command, String claimId,
+    public static Map<String, Object> forResult(EndpointCommand command, Parties parties, String claimId,
                                                 EndpointCommandResult result,
                                                 Instant startedAt, Instant finishedAt) {
         Map<String, Object> evidence =
-                forRejectedResult(command, claimId, result.getResultStatus().name());
+                forRejectedResult(command, parties, claimId, result.getResultStatus().name());
         evidence.put("resultId", String.valueOf(result.getId()));
         evidence.put("resultSha256", resultSha256(result));
         evidence.put("resultDigestVersion", RESULT_DIGEST_VERSION);
@@ -81,7 +133,7 @@ public final class CommandReceiptEvidence {
     }
 
     /**
-     * SHA-256 over the stored (already redacted) result row, the same whether
+     * SHA-256 over the result row as it is stored, the same whether
      * computed before the insert or from a row read back. The two agent times
      * are left out because jsonb does not give them back exactly; they are in
      * the chained event itself.
@@ -108,10 +160,10 @@ public final class CommandReceiptEvidence {
         }
     }
 
-    private static Map<String, Object> base(EndpointCommand command, String claimId, String receipt) {
+    private static Map<String, Object> base(EndpointCommand command, Parties parties, String claimId, String receipt) {
         Map<String, Object> evidence = new LinkedHashMap<>();
         evidence.put("commandType", command.getCommandType().name());
-        evidence.put("requestedBy", command.getIssuedBySubject());
+        parties.writeTo(evidence);
         evidence.put("claimId", claimId);
         evidence.put("attemptNumber", command.getAttemptCount());
         evidence.put(AGENT_RECEIPT, receipt);
