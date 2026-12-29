@@ -15,6 +15,7 @@ import jakarta.persistence.OneToOne;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
+import org.hibernate.annotations.JavaType;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -55,6 +56,7 @@ public class EndpointCommandResult {
     @Column(name = "result_status", nullable = false, length = 32)
     private CommandResultStatus resultStatus;
 
+    @JavaType(ExactCopyJsonMapJavaType.class)
     @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "result_payload", nullable = false, columnDefinition = "jsonb")
     private Map<String, Object> resultPayload = new HashMap<>();
