@@ -164,9 +164,9 @@ public class PersonDirectory {
         // Which digits to drop depends on the country, so it is not guessed:
         // a bracket that opens with zero after the number has started is
         // refused, and the number has to be written without it.
-        String unspaced = raw.replace(" ", "");
-        int bracketedZero = unspaced.indexOf("(0");
-        if (bracketedZero > 0 && unspaced.substring(0, bracketedZero).matches(".*[0-9].*")) {
+        // Every bracket is looked at, not only the first: any digit anywhere
+        // before a "(0" makes it one of these.
+        if (raw.replace(" ", "").matches(".*[0-9].*\\(0.*")) {
             throw new IllegalArgumentException("phone has a bracketed zero; write it without");
         }
         String compact = raw.replaceAll("[ ()./-]", "");

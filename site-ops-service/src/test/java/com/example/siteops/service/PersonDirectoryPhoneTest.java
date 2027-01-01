@@ -41,6 +41,9 @@ class PersonDirectoryPhoneTest {
             "tel:+905321234567",
             "+44 (0) 20 7946 0958",    // which zero to drop depends on the country
             "0044 (0)20 7946 0958",
+            "(0044) (0)20 7946 0958",  // the second bracket, not the first
+            "(+44) (0) 20 7946 0958",
+            "0 (532) (0) 123 45 67",
     })
     void anythingThatCouldHideHowTheNumberWasWrittenIsRefused(String raw) {
         assertThatThrownBy(() -> PersonDirectory.normalizePhone(raw))
