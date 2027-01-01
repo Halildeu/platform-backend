@@ -75,10 +75,12 @@ public class InboundProcessor {
                 if (result.to() == null) {
                     // The answer goes back on the chat the message came from, quoting it.
                     outbound.enqueue(person.orgId(), person.id(), message.chatId(), result.text(),
-                            message.providerMessageId(), key, result.taskId(), result.picture());
+                            message.providerMessageId(), key, result.taskId(), result.picture(),
+                            result.replyPrefix());
                 } else {
                     outbound.enqueue(result.to().orgId(), result.to().id(), directChat(result.to()),
-                            result.text(), null, key, result.taskId(), result.picture());
+                            result.text(), null, key, result.taskId(), result.picture(),
+                            result.replyPrefix());
                 }
             }
             if (!inbound.markHandled(message.id(), person.orgId(), person.id())) {

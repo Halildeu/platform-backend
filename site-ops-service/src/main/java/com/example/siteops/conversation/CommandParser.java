@@ -12,7 +12,8 @@ final class CommandParser {
 
     enum Verb {
         LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, ASK_SUPPORT, DONE, APPROVE, SEND_BACK,
-        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES, NONE
+        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES,
+        MENU, LIST_PEOPLE, ADD_PERSON, NONE
     }
 
     /**
@@ -26,7 +27,11 @@ final class CommandParser {
 
     private static final Set<String> LIST_MINE =
             Set.of("islerim", "isler", "bekleyen islerim", "bekleyen isler", "acik islerim");
-    private static final Set<String> HELP = Set.of("yardim", "komutlar", "menu");
+    /** The written list of commands, for people who would rather type them. */
+    private static final Set<String> HELP = Set.of("komutlar", "komut listesi");
+    /** What can be done right now, one message each, answered by replying. */
+    private static final Set<String> MENU = Set.of("yardim", "menu", "secenekler", "ne yapabilirim");
+    private static final Set<String> LIST_PEOPLE = Set.of("kisiler", "kisi listesi", "rehber");
 
     /** Command words after folding; two-word commands are listed with the space. */
     private static final Map<String, Verb> WORDS = Map.ofEntries(
@@ -45,6 +50,7 @@ final class CommandParser {
             Map.entry("sure", Verb.GIVE_TIME), Map.entry("ek sure", Verb.GIVE_TIME),
             Map.entry("aktar", Verb.REASSIGN),
             Map.entry("iptal", Verb.CANCEL),
+            Map.entry("kisi ekle", Verb.ADD_PERSON), Map.entry("kisi kaydet", Verb.ADD_PERSON),
             Map.entry("foto", Verb.PICTURES), Map.entry("fotograf", Verb.PICTURES),
             Map.entry("fotograflar", Verb.PICTURES), Map.entry("resim", Verb.PICTURES),
             Map.entry("resimler", Verb.PICTURES));
@@ -62,6 +68,12 @@ final class CommandParser {
         }
         if (HELP.contains(whole)) {
             return new Parsed(Verb.HELP, null, "");
+        }
+        if (MENU.contains(whole)) {
+            return new Parsed(Verb.MENU, null, "");
+        }
+        if (LIST_PEOPLE.contains(whole)) {
+            return new Parsed(Verb.LIST_PEOPLE, null, "");
         }
         String[] words = body.strip().split("\\s+");
         String first = fold(words[0]);
@@ -82,13 +94,38 @@ final class CommandParser {
         Long refNo = null;
         // A bare number right after the command is the task number — unless it
         // counts days or weeks ("kabul 3 gün").
-        if (verb != Verb.ASSIGN && words.length > used && !isCount(words, used)) {
+        if (verb != Verb.ASSIGN && verb != Verb.ADD_PERSON && words.length > used && !isCount(words, used)) {
             refNo = refNo(words[used]);
             if (refNo != null) {
                 used++;
             }
         }
         return new Parsed(verb, refNo, restAfter(body.strip(), used));
+    }
+
+    /**
+     * Reads an answer given by replying to a message that offered or asked
+     * for something: the answer is the rest of the command that message
+     * started. A command that needs nothing more runs whatever the reply says.
+     * {@code {}} in the prefix marks where the answer goes when it does not
+     * go at the end.
+     */
+    static Parsed parseUnder(String prefix, String body) {
+        Parsed alone = parse(prefix);
+        if (alone.verb() == Verb.LIST_MINE || alone.verb() == Verb.MENU || alone.verb() == Verb.HELP
+                || alone.verb() == Verb.LIST_PEOPLE) {
+            return alone;
+        }
+        String answer = body == null ? "" : body.strip();
+        return parse(prefix.contains("{}") ? prefix.replace("{}", answer) : prefix + " " + answer);
+    }
+
+    private static final Set<String> DECLINES = Set.of("hayir", "yok", "vazgec", "vazgectim", "istemiyorum",
+            "olmaz", "bosver", "gerek yok", "yanlislikla", "yanlis");
+
+    /** Whether an answer turns down what was offered instead of taking it up. */
+    static boolean declines(String body) {
+        return body != null && DECLINES.contains(fold(body).replaceAll("[.!,]+$", "").strip());
     }
 
     private static boolean isCount(String[] words, int at) {

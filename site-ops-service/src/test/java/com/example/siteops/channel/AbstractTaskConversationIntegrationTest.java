@@ -444,7 +444,7 @@ abstract class AbstractTaskConversationIntegrationTest {
         Task first = both.stream().filter(t -> t.title().equals("Birinci iş")).findFirst().orElseThrow();
 
         say(engineer, "kabul yarın");
-        assertThat(lastTo(engineer)).startsWith("Hangi iş? Numarasını da yazın:")
+        assertThat(lastTo(engineer)).startsWith("Hangi iş? Bu mesajı yanıtlayıp numarasını yazın:")
                 .contains("#" + first.refNo() + " Birinci iş").contains("#" + second.refNo() + " İkinci iş");
         assertThat(reload(second).status()).isEqualTo(TaskStatus.ASSIGNED);
 
@@ -542,7 +542,191 @@ abstract class AbstractTaskConversationIntegrationTest {
         assertThat(count("outbound_message")).isZero();
     }
 
+    // ---------- answering by replying ----------
+
+    @Test
+    void theMenuOffersWhatFitsAndAReplyToOneOfItsMessagesIsThatAction() throws Exception {
+        say(engineer, "Menü");
+        assertThat(allTo(engineer)).extracting(line -> line.lines().findFirst().orElse(""))
+                .containsExactly(
+                        "Ne yapmak istersiniz? Aşağıdaki mesajlardan birini *yanıtlayın* (mesajı sağa kaydırın); "
+                                + "komut yazmanız gerekmez.",
+                        "*İşlerim* — bu mesajı yanıtlayın, üzerinizdeki işleri göstereyim.",
+                        "*İş ver* — bu mesajı yanıtlayıp yazın: *Ad Soyad: iş tanımı*",
+                        "*Kişiler* — yanıtlayın, listede kayıtlı kişileri göstereyim.");
+
+        // Handing out: only the name and the work are written.
+        say(director, "yardım");
+        sender.runOnce();
+        answer(director, "Murat Kaya: Perde betonu", sentId(director, "*İş ver*%"));
+        Task task = onlyTask();
+        assertThat(task.assigneeId()).isEqualTo(engineer.id());
+        assertThat(task.title()).isEqualTo("Perde betonu");
+
+        // Accepting: the notice is answered with only the date.
+        sender.runOnce();
+        answer(engineer, "yarın", sentId(engineer, "Yeni iş%"));
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ACCEPTED);
+        assertThat(reload(task).dueDate()).isEqualTo(tasks.today().plusDays(1));
+
+        // Reporting: now the menu offers it, and the photo is the whole answer.
+        jdbc.sql("DELETE FROM outbound_message WHERE person_id = :p").param("p", engineer.id()).update();
+        say(engineer, "menü");
+        assertThat(allTo(engineer)).anyMatch(line -> line.startsWith("*Yaptım*"))
+                .anyMatch(line -> line.startsWith("*Destek iste*"))
+                .noneMatch(line -> line.startsWith("*Kabul et*"));
+        sender.runOnce();
+        photoAnswering(engineer, sentId(engineer, "*Yaptım*%"));
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.DONE_REPORTED);
+        assertThat(taskRepository.countEvidence(ORG, task.id())).isEqualTo(1);
+
+        // Approving: replying is the approval — but "no" under the offer is not.
+        jdbc.sql("DELETE FROM outbound_message WHERE person_id = :p").param("p", director.id()).update();
+        say(director, "menü");
+        sender.runOnce();
+        answer(director, "Hayır.", sentId(director, "*Onayla*%"));
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.DONE_REPORTED);
+        assertThat(lastTo(director)).isEqualTo("Tamam, bir işlem yapmadım.");
+        answer(director, "tamam", sentId(director, "*Onayla*%"));
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.CLOSED);
+    }
+
+    @Test
+    void aQuestionIsAnsweredWithOnlyWhatWasMissing() throws Exception {
+        say(director, "iş ver Murat Kaya: Birinci iş");
+        say(director, "iş ver Murat Kaya: İkinci iş");
+        List<Task> both = taskRepository.findHeldBy(ORG, engineer.id(), List.of(TaskStatus.ASSIGNED));
+        Task first = both.stream().filter(t -> t.title().equals("Birinci iş")).findFirst().orElseThrow();
+        Task second = both.stream().filter(t -> t.title().equals("İkinci iş")).findFirst().orElseThrow();
+
+        // "Which one?" takes the number alone and keeps the date already given.
+        say(engineer, "kabul yarın");
+        sender.runOnce();
+        answer(engineer, String.valueOf(second.refNo()), sentId(engineer, "Hangi iş?%"));
+        assertThat(reload(second).status()).isEqualTo(TaskStatus.ACCEPTED);
+        assertThat(reload(second).dueDate()).isEqualTo(tasks.today().plusDays(1));
+        assertThat(reload(first).status()).isEqualTo(TaskStatus.ASSIGNED);
+
+        // "Why?" takes the reason's number; it is not mistaken for a task number.
+        say(engineer, "ret " + first.refNo());
+        sender.runOnce();
+        answer(engineer, "2", sentId(engineer, "*#" + first.refNo() + "* için neden seçin%"));
+        assertThat(reload(first).status()).isEqualTo(TaskStatus.REJECTED);
+        assertThat(lastReason(first)).isEqualTo(
+                com.example.siteops.domain.ReasonCode.forUse(com.example.siteops.domain.ReasonCode.Use.CANNOT_DO)
+                        .stream().sorted().toList().get(1).name());
+    }
+
+    @Test
+    void aCommandTypedInAReplyStandsOnItsOwn() throws Exception {
+        say(director, "iş ver Murat Kaya: Perde betonu");
+        Task task = onlyTask();
+        sender.runOnce();
+
+        // The notice offers acceptance, but the person wrote another command:
+        // it is read as that command, not as a date for accepting.
+        answer(engineer, "ret", sentId(engineer, "Yeni iş%"));
+
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ASSIGNED);
+        assertThat(lastTo(engineer)).startsWith("*#" + task.refNo() + "* için neden seçin");
+    }
+
+    @Test
+    void aReplyToAMessageSentToSomebodyElseIsNotAnAction() throws Exception {
+        say(director, "menü");
+        sender.runOnce();
+
+        answer(foreman, "Murat Kaya: Perde betonu", sentId(director, "*İş ver*%"));
+
+        assertThat(count("task")).isEqualTo(countTasksBefore);
+        assertThat(lastTo(foreman)).startsWith("Anlayamadım.");
+    }
+
+    // ---------- the directory ----------
+
+    @Test
+    void onlyAnAdminAddsPeopleAndWhoeverIsAddedIsKnownFromTheirFirstMessage() throws Exception {
+        String national = "05" + String.format("%09d", ThreadLocalRandom.current().nextInt(300_000_000, 599_999_999));
+        String typed = national.substring(0, 4) + " " + national.substring(4, 7) + " " + national.substring(7);
+        String stored = "90" + national.substring(1);
+        long before = count("person");
+
+        say(director, "kişi ekle Ayşe Yılmaz, " + typed);
+        assertThat(lastTo(director)).isEqualTo("Listeye kişi eklemeyi yalnız yönetici yapabilir.");
+        assertThat(count("person")).isEqualTo(before);
+
+        people.setAdmin(ORG, director.id(), true);
+        say(director, "Kişi ekle Ayşe  Yılmaz, " + typed + ", amir: Murat Kaya");
+        assertThat(lastTo(director)).startsWith("*Ayşe Yılmaz* listeye eklendi. Amiri: Murat Kaya.");
+        Person added = people.findByInternationalPhone(ORG, stored).orElseThrow();
+        assertThat(added.fullName()).isEqualTo("Ayşe Yılmaz");
+        assertThat(added.managerId()).isEqualTo(engineer.id());
+        assertThat(people.isAdmin(ORG, added.id())).isFalse();
+        // Nothing is sent to the new number by adding it.
+        assertThat(count("outbound_message WHERE person_id = '" + added.id() + "'")).isZero();
+
+        // The same number or the same name is not added twice.
+        say(director, "kişi ekle Başka Biri, " + typed);
+        assertThat(lastTo(director)).isEqualTo("Bu numara zaten kayıtlı: Ayşe Yılmaz");
+        say(director, "kişi ekle ayşe yılmaz, 0532 000 00 01");
+        assertThat(lastTo(director)).startsWith("\"ayşe yılmaz\" adıyla kayıtlı biri var.");
+        say(director, "kişi ekle Numarasız Kişi");
+        assertThat(lastTo(director)).startsWith("Şöyle yazın: *kişi ekle Ad Soyad, 0532 123 45 67*");
+        assertThat(count("person")).isEqualTo(before + 1);
+
+        // Work can be given to them at once, and they are answered when they write.
+        say(director, "iş ver Ayşe Yılmaz: Kalıp yağı");
+        when(gateway.phoneOf(added.phone() + "@c.us")).thenReturn(Optional.of(added.phone()));
+        say(added, "işlerim");
+        assertThat(lastTo(added)).contains("Kalıp yağı");
+    }
+
+    @Test
+    void theMenuOffersAddingPeopleOnlyToAnAdminAndTheAnswerIsJustTheNameAndNumber() throws Exception {
+        say(engineer, "menü");
+        assertThat(allTo(engineer)).noneMatch(line -> line.startsWith("*Kişi ekle*"));
+
+        people.setAdmin(ORG, director.id(), true);
+        say(director, "menü");
+        sender.runOnce();
+        String national = "5" + String.format("%09d", ThreadLocalRandom.current().nextInt(300_000_000, 599_999_999));
+        answer(director, "Kemal Usta, " + national, sentId(director, "*Kişi ekle*%"));
+
+        assertThat(people.findByInternationalPhone(ORG, "90" + national)).map(Person::fullName).contains("Kemal Usta");
+    }
+
+    @Test
+    void theListOfPeopleShowsNamesAndSuperiorsButNoPhoneNumber() throws Exception {
+        say(foreman, "kişiler");
+
+        String list = lastTo(foreman);
+        assertThat(list).startsWith("Kayıtlı kişiler (4):")
+                .contains("Murat Yıldız — amiri: Murat Kaya")
+                .contains("Halil Demir\n");
+        assertThat(list).doesNotContainPattern("[0-9]{7,}");
+    }
+
     // ---------- helpers ----------
+
+    /** The provider's id of a message already sent to this person, found by how its text starts. */
+    private String sentId(Person person, String like) {
+        return jdbc.sql("""
+                SELECT provider_message_id FROM outbound_message
+                 WHERE person_id = :p AND body LIKE :like AND provider_message_id IS NOT NULL
+                 ORDER BY created_at DESC LIMIT 1
+                """).param("p", person.id()).param("like", like).query(String.class).single();
+    }
+
+    /** A photo with no words, sent as a reply to one of our messages. */
+    private void photoAnswering(Person who, String quotedId) throws Exception {
+        ObjectNode event = envelope(next(), who.phone() + "@c.us", null);
+        ObjectNode payload = (ObjectNode) event.get("payload");
+        payload.put("hasMedia", true);
+        payload.putObject("media").putNull("url").put("mimetype", "image/jpeg");
+        payload.putObject("replyTo").put("id", quotedId);
+        deliver(event);
+        processor.runOnce();
+    }
 
     private long countTasksBefore;
 

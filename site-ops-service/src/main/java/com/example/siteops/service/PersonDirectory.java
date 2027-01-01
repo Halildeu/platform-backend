@@ -55,6 +55,28 @@ public class PersonDirectory {
                 .optional();
     }
 
+    /** Whether this person may add people to the organisation's directory. */
+    public boolean isAdmin(UUID orgId, UUID personId) {
+        return jdbc.sql("SELECT admin FROM person WHERE org_id = :orgId AND id = :id AND active = TRUE")
+                .param("orgId", orgId)
+                .param("id", personId)
+                .query(Boolean.class)
+                .optional()
+                .orElse(false);
+    }
+
+    /** Gives or takes away the right to add people. */
+    public void setAdmin(UUID orgId, UUID personId, boolean admin) {
+        int rows = jdbc.sql("UPDATE person SET admin = :admin WHERE org_id = :orgId AND id = :id")
+                .param("admin", admin)
+                .param("orgId", orgId)
+                .param("id", personId)
+                .update();
+        if (rows != 1) {
+            throw new IllegalArgumentException("person is not in this organisation's directory");
+        }
+    }
+
     /** Everybody in the organisation who has not left, by name. */
     public List<Person> listActive(UUID orgId) {
         return jdbc.sql("""
