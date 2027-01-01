@@ -47,7 +47,7 @@ public class InboundProcessor {
                 // Never the message text: it is somebody's conversation.
                 log.warn("inbound message {} failed (attempt {}): {}",
                         message.id(), message.attempts() + 1, e.getClass().getSimpleName());
-                inbound.recordFailure(message, e.getClass().getSimpleName() + ": " + e.getMessage());
+                inbound.recordFailure(message, FailureSummary.of(e));
             }
         }
         return due.size();

@@ -2,6 +2,7 @@ package com.example.siteops.channel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Instant;
@@ -10,7 +11,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -29,7 +29,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class WahaWebhookController {
 
     public static final String PATH = "/internal/channel/waha/webhook";
-    private static final int MAX_BODY_BYTES = 256 * 1024;
+    static final int MAX_BODY_BYTES = 256 * 1024;
     private static final Logger log = LoggerFactory.getLogger(WahaWebhookController.class);
 
     private final WahaProperties properties;
@@ -46,20 +46,28 @@ public class WahaWebhookController {
 
     @PostMapping(PATH)
     public ResponseEntity<Void> receive(
-            @RequestBody(required = false) byte[] body,
+            HttpServletRequest request,
             @RequestHeader(value = "X-Webhook-Hmac", required = false) String signature,
-            @RequestHeader(value = "X-Webhook-Hmac-Algorithm", required = false) String algorithm) {
+            @RequestHeader(value = "X-Webhook-Hmac-Algorithm", required = false) String algorithm)
+            throws IOException {
+        // Everything that can be refused without touching the body is refused
+        // first: the caller is not authenticated yet.
         if (!properties.enabled() || properties.hmacKey() == null || properties.hmacKey().isBlank()) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
         }
-        if (body == null || body.length == 0) {
+        if (signature == null || !WahaSignature.ALGORITHM_HEADER_VALUE.equalsIgnoreCase(algorithm)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
+        if (request.getContentLengthLong() > MAX_BODY_BYTES) {
+            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).build();
+        }
+        // The declared length can be absent or untrue (chunked transfer), so
+        // the read itself stops one byte past the limit.
+        byte[] body = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
         if (body.length > MAX_BODY_BYTES) {
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).build();
         }
-        if (!WahaSignature.ALGORITHM_HEADER_VALUE.equalsIgnoreCase(algorithm)
-                || !WahaSignature.matches(properties.hmacKey(), body, signature)) {
+        if (body.length == 0 || !WahaSignature.matches(properties.hmacKey(), body, signature)) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
         }
 

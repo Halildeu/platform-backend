@@ -45,7 +45,7 @@ public class OutboundSender {
             } catch (RuntimeException e) {
                 log.warn("outbound message {} failed (attempt {}): {}",
                         message.id(), message.attempts() + 1, e.getClass().getSimpleName());
-                outbound.recordFailure(message, e.getClass().getSimpleName() + ": " + e.getMessage());
+                outbound.recordFailure(message, FailureSummary.of(e));
             }
         }
         return sent;

@@ -29,12 +29,15 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.web.client.HttpClientErrorException;
 
 /**
  * The channel from the signed webhook call to the queued and sent reply, with
@@ -292,12 +295,46 @@ abstract class AbstractChannelIntegrationTest {
         assertThat(count("outbound_message")).as("only the first message was answered").isEqualTo(1);
     }
 
+    @Test
+    void aForeignNumberThatLooksLikeALocalOneIsNotSomebodyElse() throws Exception {
+        // 5016223344 is a complete number in another country. Completing it
+        // the way a hand-typed Turkish mobile is completed would turn it into
+        // the victim's 905016223344.
+        String victimPhone = "9050" + String.format("%08d", ThreadLocalRandom.current().nextInt(100_000_000));
+        Person victim = people.add(ORG, "Kurban", victimPhone, director.id());
+        String foreignDigits = victimPhone.substring(2);
+        String foreignChat = foreignDigits + "@c.us";
+        when(gateway.phoneOf(foreignChat)).thenReturn(Optional.of(foreignDigits));
+
+        deliver(message("X1", foreignChat, "işlerim")).andExpect(status().isNoContent());
+        processor.runOnce();
+
+        assertThat(jdbc.sql("SELECT status FROM inbound_message").query(String.class).single())
+                .isEqualTo("UNKNOWN_SENDER");
+        assertThat(count("outbound_message")).isZero();
+        assertThat(count("channel_identity")).isZero();
+        assertThat(people.findByInternationalPhone(ORG, victimPhone)).map(Person::id).contains(victim.id());
+    }
+
+    @Test
+    void anOversizedCallIsCutOffAtTheLimit() throws Exception {
+        byte[] huge = new byte[WahaWebhookController.MAX_BODY_BYTES + 1];
+        java.util.Arrays.fill(huge, (byte) ' ');
+
+        deliver(huge).andExpect(status().isPayloadTooLarge());
+
+        assertThat(count("inbound_message")).isZero();
+    }
+
     // ---------- when something is down ----------
 
     @Test
     void aProviderOutageWhileFindingTheSenderKeepsTheMessageForLater() throws Exception {
         String hidden = "123123123123123@lid";
-        when(gateway.phoneOf(hidden)).thenThrow(new IllegalStateException("provider unreachable"));
+        when(gateway.phoneOf(hidden)).thenThrow(HttpClientErrorException.create(
+                HttpStatus.NOT_FOUND, "Not Found", HttpHeaders.EMPTY,
+                "{\"message\":\"synthetic-private-detail 905001112233\"}".getBytes(StandardCharsets.UTF_8),
+                StandardCharsets.UTF_8));
 
         deliver(message("O1", hidden, "işlerim")).andExpect(status().isNoContent());
         assertThat(processor.runOnce()).isEqualTo(1);
@@ -308,12 +345,15 @@ abstract class AbstractChannelIntegrationTest {
         assertThat(jdbc.sql("SELECT next_attempt_at FROM inbound_message").query(OffsetDateTime.class).single())
                 .isAfter(OffsetDateTime.now());
         assertThat(processor.runOnce()).as("waits before the next try").isZero();
+        assertThat(jdbc.sql("SELECT last_error FROM inbound_message").query(String.class).single())
+                .as("kind and status only, nothing the provider said").isEqualTo("NotFound http=404");
     }
 
     @Test
     void aFailedSendStaysQueuedAndIsNotHammered() throws Exception {
-        when(gateway.sendText(anyString(), anyString(), any()))
-                .thenThrow(new IllegalStateException("session not working"));
+        when(gateway.sendText(anyString(), anyString(), any())).thenThrow(HttpClientErrorException.create(
+                HttpStatus.BAD_REQUEST, "Bad Request", HttpHeaders.EMPTY,
+                "synthetic-private-message".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
         deliver(message("F1", engineerChat, "işlerim")).andExpect(status().isNoContent());
         processor.runOnce();
 
@@ -323,6 +363,8 @@ abstract class AbstractChannelIntegrationTest {
         verify(gateway, times(1)).sendText(anyString(), anyString(), any());
         assertThat(jdbc.sql("SELECT status FROM outbound_message").query(String.class).single()).isEqualTo("PENDING");
         assertThat(jdbc.sql("SELECT attempts FROM outbound_message").query(Integer.class).single()).isEqualTo(1);
+        assertThat(jdbc.sql("SELECT last_error FROM outbound_message").query(String.class).single())
+                .as("kind and status only, nothing the provider said").isEqualTo("BadRequest http=400");
     }
 
     @Test

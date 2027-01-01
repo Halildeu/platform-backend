@@ -92,6 +92,30 @@ public class PersonDirectory {
         return Optional.empty();
     }
 
+    /**
+     * Looks a person up by a number that is already complete: digits only,
+     * country code first, as a messaging provider reports it. Nothing is
+     * guessed or completed here — "5016223344" is a number in country 50, not
+     * a Turkish mobile missing its prefix, and must not match "905016223344".
+     */
+    public Optional<Person> findByInternationalPhone(UUID orgId, String digits) {
+        if (digits == null || !digits.matches("[0-9]{10,15}")) {
+            return Optional.empty();
+        }
+        return jdbc.sql("""
+                SELECT id, org_id, full_name, phone, manager_id, active
+                  FROM person WHERE org_id = :orgId AND phone = :phone
+                """)
+                .param("orgId", orgId)
+                .param("phone", digits)
+                .query(PersonDirectory::map)
+                .optional();
+    }
+
+    /**
+     * Looks a person up by a number as a human wrote it; see
+     * {@link #normalizePhone}. Not for numbers reported by a provider.
+     */
     public Optional<Person> findByPhone(UUID orgId, String phone) {
         return jdbc.sql("""
                 SELECT id, org_id, full_name, phone, manager_id, active

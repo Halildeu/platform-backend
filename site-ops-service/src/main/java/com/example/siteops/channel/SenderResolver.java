@@ -46,16 +46,10 @@ public class SenderResolver {
         if (phone.isEmpty()) {
             return Optional.empty();
         }
-        Optional<Person> person = findByPhone(orgId, phone.get()).filter(Person::active);
+        // The provider's number is complete as it stands; it is compared as
+        // is and never completed the way a hand-typed local number would be.
+        Optional<Person> person = people.findByInternationalPhone(orgId, phone.get()).filter(Person::active);
         person.ifPresent(p -> identities.remember(chatId, orgId, p.id(), p.phone()));
         return person;
-    }
-
-    private Optional<Person> findByPhone(UUID orgId, String phone) {
-        try {
-            return people.findByPhone(orgId, phone);
-        } catch (IllegalArgumentException notANumber) {
-            return Optional.empty();
-        }
     }
 }

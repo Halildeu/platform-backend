@@ -5,10 +5,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
 /** Talks to WAHA's HTTP API. */
@@ -48,22 +46,25 @@ public class WahaGateway implements MessagingGateway {
         if (chatId.endsWith(DIRECT_CHAT_SUFFIX)) {
             return digits(chatId);
         }
-        JsonNode response;
-        try {
-            response = client.get()
-                    .uri("/api/{session}/lids/{lid}", properties.session(), chatId)
-                    .retrieve()
-                    .body(JsonNode.class);
-        } catch (HttpClientErrorException e) {
-            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
-                return Optional.empty();
-            }
-            throw e;
+        // "Unknown" is only what the provider says in so many words: a
+        // successful answer whose pn is null. Any error status, 404 included,
+        // may just as well be a missing session or a wrong address, so it is
+        // raised and the message is tried again instead of being written off.
+        JsonNode response = client.get()
+                .uri("/api/{session}/lids/{lid}", properties.session(), chatId)
+                .retrieve()
+                .body(JsonNode.class);
+        if (response == null || !response.has("pn")) {
+            throw new IllegalStateException("provider answer has no pn field");
         }
-        if (response == null || !response.path("pn").isTextual()) {
+        JsonNode pn = response.get("pn");
+        if (pn.isNull()) {
             return Optional.empty();
         }
-        return digits(response.path("pn").asText());
+        if (!pn.isTextual()) {
+            throw new IllegalStateException("provider answer has an unexpected pn field");
+        }
+        return digits(pn.asText());
     }
 
     /** The id comes back as a plain string or as an object, depending on the engine. */

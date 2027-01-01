@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestClient;
 
@@ -89,14 +90,28 @@ class WahaGatewayTest {
     }
 
     @Test
-    void anAddressTheProviderCannotMapHasNoPhone() {
+    void anAddressTheProviderSaysItCannotMapHasNoPhone() {
         waha.expect(requestTo("http://waha.test/api/saha/lids/222%40lid"))
                 .andRespond(withSuccess("{\"lid\":\"222@lid\",\"pn\":null}", MediaType.APPLICATION_JSON));
+
+        assertThat(gateway.phoneOf("222@lid")).isEmpty();
+    }
+
+    @Test
+    void aNotFoundAnswerIsAnErrorBecauseItMayBeAMissingSession() {
         waha.expect(requestTo("http://waha.test/api/saha/lids/333%40lid"))
                 .andRespond(withResourceNotFound());
 
-        assertThat(gateway.phoneOf("222@lid")).isEmpty();
-        assertThat(gateway.phoneOf("333@lid")).isEmpty();
+        assertThatThrownBy(() -> gateway.phoneOf("333@lid"))
+                .isInstanceOf(HttpClientErrorException.NotFound.class);
+    }
+
+    @Test
+    void anAnswerWithoutTheExpectedFieldIsAnErrorNotAStranger() {
+        waha.expect(requestTo("http://waha.test/api/saha/lids/555%40lid"))
+                .andRespond(withSuccess("{\"message\":\"something else\"}", MediaType.APPLICATION_JSON));
+
+        assertThatThrownBy(() -> gateway.phoneOf("555@lid")).isInstanceOf(IllegalStateException.class);
     }
 
     @Test
