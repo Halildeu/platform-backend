@@ -297,6 +297,28 @@ abstract class AbstractTaskServiceIntegrationTest {
     }
 
     @Test
+    void aLoopInTheChainMeansNobodyIsAbove() {
+        // director -> nobody today; bend the chain into a loop by hand:
+        // director reports to chief, chief (who has left) reports to director.
+        people.setActive(org, chief.id(), false);
+        jdbc.sql("UPDATE person SET manager_id = :m WHERE id = :id")
+                .param("m", chief.id()).param("id", director.id()).update();
+
+        assertThat(people.findActiveSuperior(org, director.id()))
+                .as("a person is never their own superior").isEmpty();
+
+        Task task = service.assign(org, TaskKind.TASK, "İhale dosyası", null,
+                director.id(), director.id(), null);
+        UUID id = task.id();
+        assertThatThrownBy(() -> service.escalate(org, id, director.id(), ReasonCode.NO_TIME))
+                .isInstanceOfSatisfying(TaskRuleViolation.class,
+                        v -> assertThat(v.code()).isEqualTo(TaskRuleViolation.Code.NO_SUPERIOR));
+
+        // Still finds a real superior from below the loop, and does not spin.
+        assertThat(people.findActiveSuperior(org, engineer.id())).map(Person::id).contains(director.id());
+    }
+
+    @Test
     void grantingMoreTimeCannotShortenTheDate() {
         Task task = service.assign(org, TaskKind.TASK, "Çatı izolasyonu", null,
                 director.id(), foreman.id(), null);

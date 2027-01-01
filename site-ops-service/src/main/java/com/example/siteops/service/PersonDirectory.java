@@ -4,15 +4,15 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.time.OffsetDateTime;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 @Repository
 public class PersonDirectory {
-
-    private static final int MAX_CHAIN_DEPTH = 32;
 
     private final JdbcClient jdbc;
     private final Clock clock;
@@ -69,13 +69,19 @@ public class PersonDirectory {
     /**
      * The nearest superior who is still active, looking up the chain past
      * people who have left. Empty when there is nobody above.
+     *
+     * <p>The chain is data and can be edited into a loop (A reports to B,
+     * B to A). Nobody inside a loop is above anybody, so the walk stops the
+     * moment it meets a person it has already seen, the starting person
+     * included, and reports nobody rather than handing back one of them.
      */
     public Optional<Person> findActiveSuperior(UUID orgId, UUID personId) {
+        Set<UUID> seen = new HashSet<>();
+        seen.add(personId);
         Optional<Person> current = find(orgId, personId);
-        // The bound only matters if the chain was edited into a loop by hand.
-        for (int hop = 0; hop < MAX_CHAIN_DEPTH && current.isPresent(); hop++) {
+        while (current.isPresent()) {
             UUID managerId = current.get().managerId();
-            if (managerId == null) {
+            if (managerId == null || !seen.add(managerId)) {
                 return Optional.empty();
             }
             current = find(orgId, managerId);
