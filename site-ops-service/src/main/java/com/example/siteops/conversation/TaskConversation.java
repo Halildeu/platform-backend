@@ -3,6 +3,7 @@ package com.example.siteops.conversation;
 import com.example.siteops.channel.InboundMessage;
 import com.example.siteops.channel.InboundStore;
 import com.example.siteops.channel.OutboundStore;
+import com.example.siteops.channel.PictureRef;
 import com.example.siteops.conversation.CommandParser.Parsed;
 import com.example.siteops.conversation.CommandParser.Verb;
 import com.example.siteops.domain.ReasonCode;
@@ -30,6 +31,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -56,6 +58,8 @@ public class TaskConversation implements ConversationHandler {
 
     private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("dd.MM.yyyy");
     private static final int MAX_LINES = 20;
+    /** The most pictures one "foto" request is answered with. */
+    private static final int MAX_PICTURES_ON_REQUEST = 10;
     private static final int MAX_TITLE = 300;
     private static final Pattern TRAILING_APPROVER =
             Pattern.compile("(?is)^(.*?)[\\s,;]+onay\\s*:\\s*(.+)$");
@@ -75,6 +79,7 @@ public class TaskConversation implements ConversationHandler {
             *devret 12* — işi üst amirinize devreder
             *destek 12 Ad Soyad* — işi, destek istediğiniz kişiye iletir (listede kayıtlı herkes olabilir)
             *yaptım 12* — fotoğrafla birlikte, işi tamamlandı bildirir
+            *foto 12* — işin son bildirimindeki fotoğrafları gösterir
             *onay 12* — tamamlanan işi onaylar
             *iade 12* — tamamlanan işi düzeltme için geri gönderir
             Size devredilen iş için: *üstlen 12 cuma*, *aktar 12 Ad Soyad*, *süre 12 20.01*
@@ -88,10 +93,16 @@ public class TaskConversation implements ConversationHandler {
     private final OutboundStore outbound;
     private final Clock clock;
     private final TransactionTemplate nested;
+    private final boolean showPictures;
+    private final int picturesPerNotice;
 
     public TaskConversation(TaskRepository tasks, TaskService taskService, PersonDirectory people,
             InboundStore inbound, OutboundStore outbound, Clock clock,
-            PlatformTransactionManager transactionManager) {
+            PlatformTransactionManager transactionManager,
+            @Value("${site-ops.pictures.show-enabled:false}") boolean showPictures,
+            @Value("${site-ops.pictures.per-notice:4}") int picturesPerNotice) {
+        this.showPictures = showPictures;
+        this.picturesPerNotice = Math.max(1, picturesPerNotice);
         this.tasks = tasks;
         this.taskService = taskService;
         this.people = people;
@@ -368,6 +379,7 @@ public class TaskConversation implements ConversationHandler {
                 tell(out, sender, task.assignerId(), "*#" + no + "* tamamlandı bildirildi — " + sender.fullName()
                         + ", " + photos.size() + " fotoğraf\n" + task.title()
                         + "\nUygunsa: *onay " + no + "* · Değilse: *iade " + no + "*", task);
+                show(out, sender, task.assignerId(), task);
             }
             case APPROVE -> {
                 boolean closing = task.status() == TaskStatus.CLOSURE_PENDING;
@@ -390,8 +402,31 @@ public class TaskConversation implements ConversationHandler {
                             + " · Kontrol eden: " + sender.fullName()
                             + " · " + tasks.countEvidence(org, task.id()) + " fotoğraf"
                             + "\nUygunsa: *onay " + no + "* · Değilse: *iade " + no + "*", task);
+                    show(out, sender, task.closureApproverId(), task);
                     tell(out, sender, task.assigneeId(), "*#" + no + "* kontrolden geçti; kapanış onayı bekleniyor ("
                             + approver + ").\n" + task.title(), task);
+                }
+            }
+            case PICTURES -> {
+                // Reading is not a lifecycle step, so the rules do not cover it: only the
+                // people on the task see what was photographed for it.
+                if (!isParty(sender, task)) {
+                    return say("*#" + no + "* " + Texts.refusal(TaskRuleViolation.Code.NOT_ALLOWED));
+                }
+                List<PictureRef> pictures = inbound.findReportPictures(org, task.id());
+                if (pictures.isEmpty()) {
+                    return say("*#" + no + "* için gösterilecek fotoğraf yok.");
+                }
+                if (!showPictures) {
+                    return say("*#" + no + "* için " + pictures.size()
+                            + " fotoğraf kayıtlı. Fotoğraf gösterme henüz açık değil.");
+                }
+                int shown = Math.min(pictures.size(), MAX_PICTURES_ON_REQUEST);
+                for (int i = 0; i < shown; i++) {
+                    String caption = "*#" + no + "* fotoğraf " + (i + 1) + "/" + pictures.size()
+                            + (i == shown - 1 && shown < pictures.size()
+                                    ? " — en fazla " + MAX_PICTURES_ON_REQUEST + " fotoğraf gösterilir" : "");
+                    out.add(Outgoing.picture(null, caption, task.id(), pictures.get(i)));
                 }
             }
             case SEND_BACK -> {
@@ -494,7 +529,17 @@ public class TaskConversation implements ConversationHandler {
             boolean added = taskService.addToOpenReport(org, justReported.get(0).id(), sender.id(),
                     evidence(message.providerMessageId(), message.mediaMime()), since);
             if (added) {
-                return List.of();
+                // Nothing is said to the sender; whoever checks the work sees the extra picture.
+                Task task = justReported.get(0);
+                List<Outgoing> out = new ArrayList<>();
+                if (showPictures) {
+                    people.find(org, task.assignerId()).filter(Person::active)
+                            .filter(reviewer -> !reviewer.id().equals(sender.id()))
+                            .ifPresent(reviewer -> out.add(Outgoing.picture(reviewer,
+                                    "*#" + task.refNo() + "* ek fotoğraf — " + sender.fullName(), task.id(),
+                                    new PictureRef(message.chatId(), message.providerMessageId()))));
+                }
+                return out;
             }
         }
         long window = clock.instant().getEpochSecond() / PHOTO_AFTER_REPORT.toSeconds();
@@ -552,7 +597,7 @@ public class TaskConversation implements ConversationHandler {
             case ACCEPT, DECLINE -> tasks.findHeldBy(org, me, List.of(TaskStatus.ASSIGNED));
             case HAND_UP, ASK_SUPPORT -> tasks.findHeldBy(org, me, OPEN_FOR_HOLDER);
             case DONE -> tasks.findHeldBy(org, me, List.of(TaskStatus.ACCEPTED, TaskStatus.RETURNED));
-            case APPROVE, SEND_BACK -> {
+            case APPROVE, SEND_BACK, PICTURES -> {
                 List<Task> all = new ArrayList<>(tasks.findAwaitingReviewBy(org, me));
                 all.addAll(tasks.findAwaitingClosureBy(org, me));
                 yield all;
@@ -618,6 +663,36 @@ public class TaskConversation implements ConversationHandler {
         }
         people.find(sender.orgId(), personId).filter(Person::active)
                 .ifPresent(person -> out.add(Outgoing.to(person, text, task.id())));
+    }
+
+    /**
+     * Shows the pictures of the latest report to somebody who has to decide
+     * on it. They follow the words as separate messages, so a picture that
+     * cannot be shown never holds back the request itself.
+     */
+    private void show(List<Outgoing> out, Person sender, UUID personId, Task task) {
+        if (!showPictures || personId == null || personId.equals(sender.id())) {
+            return;
+        }
+        Optional<Person> person = people.find(sender.orgId(), personId).filter(Person::active);
+        if (person.isEmpty()) {
+            return;
+        }
+        List<PictureRef> pictures = inbound.findReportPictures(sender.orgId(), task.id());
+        int shown = Math.min(pictures.size(), picturesPerNotice);
+        for (int i = 0; i < shown; i++) {
+            String caption = "*#" + task.refNo() + "* fotoğraf " + (i + 1) + "/" + pictures.size()
+                    + (i == shown - 1 && shown < pictures.size()
+                            ? " — kalanlar için: *foto " + task.refNo() + "*" : "");
+            out.add(Outgoing.picture(person.get(), caption, task.id(), pictures.get(i)));
+        }
+    }
+
+    /** The people a task belongs to: who gave it, who holds it, who handed it up, who signs it off. */
+    private static boolean isParty(Person person, Task task) {
+        UUID id = person.id();
+        return id.equals(task.assignerId()) || id.equals(task.assigneeId())
+                || id.equals(task.closureApproverId()) || id.equals(task.escalatedFromId());
     }
 
     private static ReasonCode reason(String typed, ReasonCode.Use use) {

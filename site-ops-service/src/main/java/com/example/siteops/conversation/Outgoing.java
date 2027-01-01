@@ -1,5 +1,6 @@
 package com.example.siteops.conversation;
 
+import com.example.siteops.channel.PictureRef;
 import com.example.siteops.service.Person;
 import java.util.UUID;
 
@@ -10,8 +11,14 @@ import java.util.UUID;
  * @param taskId    the task it is about, so an answer to it needs no number
  * @param dedupeKey when set, at most one message with this key is ever sent;
  *                  otherwise the message is tied to the incoming one it answers
+ * @param picture   a received picture to show, with the text as the line under
+ *                  it; null for plain text
  */
-public record Outgoing(Person to, String text, UUID taskId, String dedupeKey) {
+public record Outgoing(Person to, String text, UUID taskId, String dedupeKey, PictureRef picture) {
+
+    public Outgoing(Person to, String text, UUID taskId, String dedupeKey) {
+        this(to, text, taskId, dedupeKey, null);
+    }
 
     static Outgoing reply(String text) {
         return new Outgoing(null, text, null, null);
@@ -23,5 +30,9 @@ public record Outgoing(Person to, String text, UUID taskId, String dedupeKey) {
 
     static Outgoing to(Person person, String text, UUID taskId) {
         return new Outgoing(person, text, taskId, null);
+    }
+
+    static Outgoing picture(Person person, String caption, UUID taskId, PictureRef picture) {
+        return new Outgoing(person, caption, taskId, null, picture);
     }
 }

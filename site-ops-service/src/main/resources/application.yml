@@ -39,6 +39,12 @@ site-ops:
     hmac-key: ${SITE_OPS_WAHA_HMAC_KEY:}
     org-id: ${SITE_OPS_ORG_ID:}
     send-gap: ${SITE_OPS_WAHA_SEND_GAP:1500ms}
+  pictures:
+    # Showing a report's pictures to the people who decide on it. Off by
+    # default: turning it on makes the gateway download those pictures (only
+    # ones already recorded as evidence, one at a time, when they are shown).
+    show-enabled: ${SITE_OPS_PICTURES_SHOW_ENABLED:false}
+    per-notice: ${SITE_OPS_PICTURES_PER_NOTICE:4}
   digest:
     # The morning summary: on these days, from this hour (site time) and for
     # the window after it, everybody with something waiting is told once.

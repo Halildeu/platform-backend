@@ -169,4 +169,30 @@ public class InboundStore {
         }
         return text.length() > 500 ? text.substring(0, 500) : text;
     }
+
+    /**
+     * The pictures of a task's latest completion report, in the order they
+     * arrived, as the messages they arrived in. Pictures of an earlier report that was sent
+     * back are not part of what is being decided on and are left out.
+     */
+    public List<PictureRef> findReportPictures(UUID orgId, UUID taskId) {
+        return jdbc.sql("""
+                SELECT i.chat_id, e.provider_message_id
+                  FROM task_message_evidence e
+                  JOIN inbound_message i
+                    ON i.channel = e.channel AND i.provider_message_id = e.provider_message_id
+                 WHERE e.org_id = :orgId AND e.task_id = :taskId
+                   AND e.event_id = (SELECT r.id FROM task_event r
+                                      WHERE r.org_id = :orgId AND r.task_id = :taskId
+                                        AND r.event_type = 'DONE_REPORTED'
+                                      ORDER BY r.created_at DESC, r.id DESC
+                                      LIMIT 1)
+                   AND (e.mime_type IS NULL OR LOWER(e.mime_type) LIKE 'image/%')
+                 ORDER BY i.received_at, i.provider_message_id
+                """)
+                .param("orgId", orgId)
+                .param("taskId", taskId)
+                .query((rs, row) -> new PictureRef(rs.getString(1), rs.getString(2)))
+                .list();
+    }
 }

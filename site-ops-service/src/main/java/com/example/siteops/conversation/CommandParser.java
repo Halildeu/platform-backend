@@ -12,7 +12,7 @@ final class CommandParser {
 
     enum Verb {
         LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, ASK_SUPPORT, DONE, APPROVE, SEND_BACK,
-        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, NONE
+        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES, NONE
     }
 
     /**
@@ -44,7 +44,10 @@ final class CommandParser {
             Map.entry("ustlen", Verb.TAKE_OVER), Map.entry("ustleniyorum", Verb.TAKE_OVER),
             Map.entry("sure", Verb.GIVE_TIME), Map.entry("ek sure", Verb.GIVE_TIME),
             Map.entry("aktar", Verb.REASSIGN),
-            Map.entry("iptal", Verb.CANCEL));
+            Map.entry("iptal", Verb.CANCEL),
+            Map.entry("foto", Verb.PICTURES), Map.entry("fotograf", Verb.PICTURES),
+            Map.entry("fotograflar", Verb.PICTURES), Map.entry("resim", Verb.PICTURES),
+            Map.entry("resimler", Verb.PICTURES));
 
     private CommandParser() {
     }

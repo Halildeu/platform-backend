@@ -16,6 +16,8 @@ import org.springframework.stereotype.Component;
 @Component
 public class OutboundSender {
 
+    static final String PICTURE_UNAVAILABLE = "\n(Fotoğraf WhatsApp'tan alınamadı.)";
+
     private static final int BATCH = 10;
     private static final Logger log = LoggerFactory.getLogger(OutboundSender.class);
 
@@ -38,8 +40,7 @@ public class OutboundSender {
                 break;
             }
             try {
-                Optional<String> providerId =
-                        gateway.sendText(message.chatId(), message.body(), message.replyToProviderId());
+                Optional<String> providerId = send(message);
                 outbound.markSent(message.id(), providerId.orElse(null));
                 sent++;
             } catch (RuntimeException e) {
@@ -49,6 +50,23 @@ public class OutboundSender {
             }
         }
         return sent;
+    }
+
+    /**
+     * A message with a picture asks the provider for it first. When the
+     * provider has none to give, the words still go out, saying so: the
+     * person is told a picture exists rather than left waiting for it.
+     */
+    private Optional<String> send(OutboundMessage message) {
+        if (message.picture() == null) {
+            return gateway.sendText(message.chatId(), message.body(), message.replyToProviderId());
+        }
+        Optional<ReceivedPicture> picture = gateway.fetchPicture(message.picture());
+        if (picture.isEmpty()) {
+            log.warn("outbound message {}: the provider has no picture to give", message.id());
+            return gateway.sendText(message.chatId(), message.body() + PICTURE_UNAVAILABLE, null);
+        }
+        return gateway.sendPicture(message.chatId(), picture.get(), message.body());
     }
 
     private boolean pause() {
