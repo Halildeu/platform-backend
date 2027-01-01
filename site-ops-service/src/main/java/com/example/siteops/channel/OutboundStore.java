@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -26,14 +27,14 @@ public class OutboundStore {
      * queues nothing.
      */
     public void enqueue(UUID orgId, UUID personId, String chatId, String body,
-            String replyToProviderId, String dedupeKey) {
+            String replyToProviderId, String dedupeKey, UUID taskId) {
         OffsetDateTime now = OffsetDateTime.now(clock);
         jdbc.sql("""
                 INSERT INTO outbound_message (id, org_id, person_id, channel, chat_id, body,
-                                              reply_to_provider_id, dedupe_key, status, attempts,
-                                              next_attempt_at, created_at)
+                                              reply_to_provider_id, dedupe_key, task_id, status,
+                                              attempts, next_attempt_at, created_at)
                 VALUES (:id, :orgId, :personId, :channel, :chatId, :body,
-                        :replyTo, :dedupeKey, 'PENDING', 0, :now, :now)
+                        :replyTo, :dedupeKey, :taskId, 'PENDING', 0, :now, :now)
                 ON CONFLICT DO NOTHING
                 """)
                 .param("id", UUID.randomUUID())
@@ -44,8 +45,43 @@ public class OutboundStore {
                 .param("body", body)
                 .param("replyTo", replyToProviderId)
                 .param("dedupeKey", dedupeKey)
+                .param("taskId", taskId)
                 .param("now", now)
                 .update();
+    }
+
+    /**
+     * The task a message we sent to this person was about, given the id the
+     * provider quotes when somebody answers it. Providers quote either the
+     * full id or only its last part, so both are matched; the person is part
+     * of the key so that nobody reaches a task through a message sent to
+     * somebody else.
+     */
+    public Optional<UUID> findTaskOfSentMessage(UUID orgId, UUID personId, String quotedId) {
+        if (quotedId == null || quotedId.isBlank()) {
+            return Optional.empty();
+        }
+        String last = quotedId.substring(quotedId.lastIndexOf('_') + 1);
+        boolean plain = last.matches("[A-Za-z0-9]{8,}");
+        return jdbc.sql("""
+                SELECT task_id FROM outbound_message
+                 WHERE org_id = :orgId AND person_id = :personId AND channel = :channel
+                   AND task_id IS NOT NULL
+                   AND (provider_message_id = :quoted
+                        OR (:plain = TRUE AND (provider_message_id = :last
+                                               OR provider_message_id LIKE :suffix)))
+                 ORDER BY created_at DESC
+                 LIMIT 1
+                """)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .param("channel", InboundStore.CHANNEL)
+                .param("quoted", quotedId)
+                .param("plain", plain)
+                .param("last", last)
+                .param("suffix", "%\\_" + last)
+                .query((rs, row) -> rs.getObject(1, UUID.class))
+                .optional();
     }
 
     public List<OutboundMessage> findDue(int limit) {

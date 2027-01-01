@@ -1,0 +1,134 @@
+package com.example.siteops.conversation;
+
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Reads the fixed command words people type. No guessing: a message either
+ * starts with a known word or it is not a command.
+ */
+final class CommandParser {
+
+    enum Verb {
+        LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, DONE, APPROVE, SEND_BACK,
+        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, NONE
+    }
+
+    /**
+     * @param refNo the task number when the person wrote one, else null
+     * @param rest  what follows the command word and number, as typed
+     */
+    record Parsed(Verb verb, Long refNo, String rest) {
+    }
+
+    private static final Locale TURKISH = Locale.forLanguageTag("tr");
+
+    private static final Set<String> LIST_MINE =
+            Set.of("islerim", "isler", "bekleyen islerim", "bekleyen isler", "acik islerim");
+    private static final Set<String> HELP = Set.of("yardim", "komutlar", "menu");
+
+    /** Command words after folding; two-word commands are listed with the space. */
+    private static final Map<String, Verb> WORDS = Map.ofEntries(
+            Map.entry("is ver", Verb.ASSIGN), Map.entry("isver", Verb.ASSIGN),
+            Map.entry("gorev ver", Verb.ASSIGN), Map.entry("ata", Verb.ASSIGN),
+            Map.entry("kabul", Verb.ACCEPT), Map.entry("aliyorum", Verb.ACCEPT),
+            Map.entry("ret", Verb.DECLINE), Map.entry("red", Verb.DECLINE), Map.entry("reddet", Verb.DECLINE),
+            Map.entry("devret", Verb.HAND_UP),
+            Map.entry("yaptim", Verb.DONE), Map.entry("tamamladim", Verb.DONE),
+            Map.entry("bitti", Verb.DONE), Map.entry("bitirdim", Verb.DONE), Map.entry("tamamlandi", Verb.DONE),
+            Map.entry("onay", Verb.APPROVE), Map.entry("onayla", Verb.APPROVE),
+            Map.entry("onayliyorum", Verb.APPROVE), Map.entry("uygun", Verb.APPROVE),
+            Map.entry("iade", Verb.SEND_BACK),
+            Map.entry("ustlen", Verb.TAKE_OVER), Map.entry("ustleniyorum", Verb.TAKE_OVER),
+            Map.entry("sure", Verb.GIVE_TIME), Map.entry("ek sure", Verb.GIVE_TIME),
+            Map.entry("aktar", Verb.REASSIGN),
+            Map.entry("iptal", Verb.CANCEL));
+
+    private CommandParser() {
+    }
+
+    static Parsed parse(String body) {
+        if (body == null || body.isBlank()) {
+            return new Parsed(Verb.NONE, null, "");
+        }
+        String whole = fold(body);
+        if (LIST_MINE.contains(whole)) {
+            return new Parsed(Verb.LIST_MINE, null, "");
+        }
+        if (HELP.contains(whole)) {
+            return new Parsed(Verb.HELP, null, "");
+        }
+        String[] words = body.strip().split("\\s+");
+        String first = fold(words[0]);
+        int used = 1;
+        Verb verb = null;
+        if (words.length > 1) {
+            verb = WORDS.get(first + " " + fold(words[1]));
+            if (verb != null) {
+                used = 2;
+            }
+        }
+        if (verb == null) {
+            verb = WORDS.get(first);
+        }
+        if (verb == null) {
+            return new Parsed(Verb.NONE, null, body.strip());
+        }
+        Long refNo = null;
+        // A bare number right after the command is the task number — unless it
+        // counts days or weeks ("kabul 3 gün").
+        if (verb != Verb.ASSIGN && words.length > used && !isCount(words, used)) {
+            refNo = refNo(words[used]);
+            if (refNo != null) {
+                used++;
+            }
+        }
+        return new Parsed(verb, refNo, restAfter(body.strip(), used));
+    }
+
+    private static boolean isCount(String[] words, int at) {
+        if (words.length <= at + 1 || !words[at].matches("[0-9]{1,3}")) {
+            return false;
+        }
+        String unit = fold(words[at + 1]);
+        return unit.equals("gun") || unit.equals("hafta");
+    }
+
+    private static Long refNo(String word) {
+        String digits = word.startsWith("#") ? word.substring(1) : word;
+        if (!digits.matches("[0-9]{1,9}")) {
+            return null;
+        }
+        return Long.parseLong(digits);
+    }
+
+    /** The message with its first {@code words} words removed, spacing inside the rest kept. */
+    private static String restAfter(String text, int words) {
+        int at = 0;
+        for (int i = 0; i < words; i++) {
+            while (at < text.length() && !Character.isWhitespace(text.charAt(at))) {
+                at++;
+            }
+            while (at < text.length() && Character.isWhitespace(text.charAt(at))) {
+                at++;
+            }
+        }
+        return text.substring(at).strip();
+    }
+
+    /**
+     * Lower-cases the Turkish way and drops the letters people type either
+     * way on a phone keyboard, so "İşlerim", "ISLERIM" and "islerim?" are the
+     * same word.
+     */
+    static String fold(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String lower = raw.toLowerCase(TURKISH)
+                .replace('ı', 'i').replace('ş', 's').replace('ğ', 'g')
+                .replace('ü', 'u').replace('ö', 'o').replace('ç', 'c');
+        return lower.replaceAll("[^a-z0-9 ]", " ").replaceAll("\\s+", " ").strip();
+    }
+}

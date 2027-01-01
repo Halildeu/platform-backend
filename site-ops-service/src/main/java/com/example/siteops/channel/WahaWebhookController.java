@@ -104,6 +104,7 @@ public class WahaWebhookController {
                 text(payload.path("body")),
                 limited(text(media.path("url")), 1000),
                 limited(text(media.path("mimetype")), 100),
+                payload.path("hasMedia").asBoolean(false),
                 limited(text(payload.path("replyTo").path("id")), 200),
                 sentAt(payload));
         if (!stored) {

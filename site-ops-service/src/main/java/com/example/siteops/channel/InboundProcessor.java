@@ -1,6 +1,7 @@
 package com.example.siteops.channel;
 
 import com.example.siteops.conversation.ConversationHandler;
+import com.example.siteops.conversation.Outgoing;
 import com.example.siteops.service.Person;
 import java.util.List;
 import java.util.Optional;
@@ -53,6 +54,11 @@ public class InboundProcessor {
         return due.size();
     }
 
+    /** Where a person is written to when they did not write first: their own number. */
+    public static String directChat(Person person) {
+        return person.phone() + "@c.us";
+    }
+
     private void handle(InboundMessage message) {
         // May call the provider, so it stays outside the database transaction.
         Optional<Person> sender = senders.resolve(message.chatId());
@@ -62,10 +68,18 @@ public class InboundProcessor {
         }
         Person person = sender.get();
         transaction.executeWithoutResult(status -> {
-            List<String> replies = conversation.handle(person, message);
-            for (int part = 0; part < replies.size(); part++) {
-                outbound.enqueue(person.orgId(), person.id(), message.chatId(), replies.get(part),
-                        message.providerMessageId(), "reply:" + message.id() + ":" + part);
+            List<Outgoing> results = conversation.handle(person, message);
+            for (int part = 0; part < results.size(); part++) {
+                Outgoing result = results.get(part);
+                String key = result.dedupeKey() != null ? result.dedupeKey() : "reply:" + message.id() + ":" + part;
+                if (result.to() == null) {
+                    // The answer goes back on the chat the message came from, quoting it.
+                    outbound.enqueue(person.orgId(), person.id(), message.chatId(), result.text(),
+                            message.providerMessageId(), key, result.taskId());
+                } else {
+                    outbound.enqueue(result.to().orgId(), result.to().id(), directChat(result.to()),
+                            result.text(), null, key, result.taskId());
+                }
             }
             if (!inbound.markHandled(message.id(), person.orgId(), person.id())) {
                 // Somebody else finished it first; undo what this attempt queued.

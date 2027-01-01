@@ -75,7 +75,7 @@ public class TaskService {
         if (command instanceof TaskCommand.Escalate || command instanceof TaskCommand.ReportDone) {
             throw new IllegalArgumentException("use the dedicated method for " + command.getClass().getSimpleName());
         }
-        return write(orgId, taskId, command, List.of());
+        return write(orgId, taskId, command, List.of(), List.of());
     }
 
     /**
@@ -89,20 +89,51 @@ public class TaskService {
             throw new TaskRuleViolation(TaskRuleViolation.Code.NOT_ALLOWED, "unknown person");
         }
         UUID superiorId = people.findActiveSuperior(orgId, actorId).map(Person::id).orElse(null);
-        return write(orgId, taskId, new TaskCommand.Escalate(actorId, reason, superiorId), List.of());
+        return write(orgId, taskId, new TaskCommand.Escalate(actorId, reason, superiorId), List.of(), List.of());
     }
 
     /** Reports a task finished, storing the attached evidence with the report. */
     @Transactional
     public Task reportDone(UUID orgId, UUID taskId, UUID actorId, List<EvidenceRef> evidence) {
-        return write(orgId, taskId, new TaskCommand.ReportDone(actorId, evidence.size()), evidence);
+        return write(orgId, taskId, new TaskCommand.ReportDone(actorId, evidence.size()), evidence, List.of());
+    }
+
+    /**
+     * Reports a task finished with photos or files that stay in the chat they
+     * were sent in. A message that already backs another report is refused:
+     * one photo proves one piece of work.
+     */
+    @Transactional
+    public Task reportDoneWithMessages(UUID orgId, UUID taskId, UUID actorId, List<MessageEvidence> evidence) {
+        return write(orgId, taskId, new TaskCommand.ReportDone(actorId, evidence.size()), List.of(), evidence);
+    }
+
+    /**
+     * Adds one more photo or file to the report a person has just filed, while
+     * that report is still waiting for review.
+     *
+     * @param filedSince only a report filed at or after this moment is added to
+     * @return false when there is no such report to add to, or the message is already used
+     */
+    @Transactional
+    public boolean addToOpenReport(
+            UUID orgId, UUID taskId, UUID actorId, MessageEvidence evidence, java.time.Instant filedSince) {
+        Task task = tasks.find(orgId, taskId).orElseThrow(() -> new TaskNotFoundException("task not found"));
+        if (task.status() != TaskStatus.DONE_REPORTED || !task.assigneeId().equals(actorId)) {
+            return false;
+        }
+        return tasks.findLatestDoneReport(orgId, taskId, actorId)
+                .filter(report -> !report.at().isBefore(filedSince))
+                .map(report -> tasks.insertMessageEvidence(task, report.eventId(), evidence))
+                .orElse(false);
     }
 
     public LocalDate today() {
         return LocalDate.now(clock.withZone(siteZone));
     }
 
-    private Task write(UUID orgId, UUID taskId, TaskCommand command, List<EvidenceRef> evidence) {
+    private Task write(UUID orgId, UUID taskId, TaskCommand command, List<EvidenceRef> evidence,
+            List<MessageEvidence> messageEvidence) {
         Task before = tasks.find(orgId, taskId)
                 .orElseThrow(() -> new TaskNotFoundException("task not found"));
         if (command instanceof TaskCommand.Reassign reassign && reassign.newAssigneeId() != null) {
@@ -115,6 +146,11 @@ public class TaskService {
         UUID eventId = tasks.insertEvent(transition, null);
         for (EvidenceRef ref : evidence) {
             tasks.insertEvidence(before, eventId, ref);
+        }
+        for (MessageEvidence ref : messageEvidence) {
+            if (!tasks.insertMessageEvidence(before, eventId, ref)) {
+                throw new TaskConflictException("that photo or file already backs another report");
+            }
         }
         return tasks.find(orgId, taskId).orElseThrow();
     }

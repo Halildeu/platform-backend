@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -52,6 +53,18 @@ public class PersonDirectory {
                 .param("id", personId)
                 .query(PersonDirectory::map)
                 .optional();
+    }
+
+    /** Everybody in the organisation who has not left, by name. */
+    public List<Person> listActive(UUID orgId) {
+        return jdbc.sql("""
+                SELECT id, org_id, full_name, phone, manager_id, active
+                  FROM person WHERE org_id = :orgId AND active = TRUE
+                 ORDER BY full_name, id
+                """)
+                .param("orgId", orgId)
+                .query(PersonDirectory::map)
+                .list();
     }
 
     /** Marks a person as having left or returned. Their history stays. */

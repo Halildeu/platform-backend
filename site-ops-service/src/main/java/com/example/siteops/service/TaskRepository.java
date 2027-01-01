@@ -118,6 +118,122 @@ public class TaskRepository {
                 .list();
     }
 
+    /** Completion reports waiting for this person's review, oldest number first. */
+    public List<Task> findAwaitingReviewBy(UUID orgId, UUID assignerId) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                 FROM task
+                WHERE org_id = :orgId AND assigner_id = :personId AND status = 'DONE_REPORTED'
+                ORDER BY ref_no
+                """)
+                .param("orgId", orgId)
+                .param("personId", assignerId)
+                .query(TaskRepository::map)
+                .list();
+    }
+
+    /** Reviewed tasks waiting for this person's closing sign-off. */
+    public List<Task> findAwaitingClosureBy(UUID orgId, UUID approverId) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                 FROM task
+                WHERE org_id = :orgId AND closure_approver_id = :personId AND status = 'CLOSURE_PENDING'
+                ORDER BY ref_no
+                """)
+                .param("orgId", orgId)
+                .param("personId", approverId)
+                .query(TaskRepository::map)
+                .list();
+    }
+
+    /** Tasks this person handed out that the holder declined; theirs to give to someone else or withdraw. */
+    public List<Task> findDeclinedAssignedBy(UUID orgId, UUID assignerId) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                 FROM task
+                WHERE org_id = :orgId AND assigner_id = :personId AND status = 'REJECTED'
+                ORDER BY ref_no
+                """)
+                .param("orgId", orgId)
+                .param("personId", assignerId)
+                .query(TaskRepository::map)
+                .list();
+    }
+
+    /** Everybody with something waiting on them, for the morning summary. */
+    public List<UUID> findPeopleWithOpenWork(UUID orgId) {
+        return jdbc.sql("""
+                SELECT assignee_id FROM task
+                 WHERE org_id = :orgId AND status IN ('ASSIGNED', 'ACCEPTED', 'RETURNED', 'ESCALATED')
+                UNION
+                SELECT assigner_id FROM task
+                 WHERE org_id = :orgId AND status IN ('DONE_REPORTED', 'REJECTED')
+                UNION
+                SELECT closure_approver_id FROM task
+                 WHERE org_id = :orgId AND status = 'CLOSURE_PENDING' AND closure_approver_id IS NOT NULL
+                """)
+                .param("orgId", orgId)
+                .query((rs, row) -> rs.getObject(1, UUID.class))
+                .list();
+    }
+
+    /**
+     * The latest completion report of a task: its history row, and who filed it.
+     * Empty when the task has never been reported done.
+     */
+    public Optional<DoneReport> findLatestDoneReport(UUID orgId, UUID taskId, UUID actorId) {
+        return jdbc.sql("""
+                SELECT id, created_at FROM task_event
+                 WHERE org_id = :orgId AND task_id = :taskId AND actor_id = :actorId
+                   AND event_type = 'DONE_REPORTED'
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1
+                """)
+                .param("orgId", orgId)
+                .param("taskId", taskId)
+                .param("actorId", actorId)
+                .query((rs, row) -> new DoneReport(
+                        rs.getObject(1, UUID.class),
+                        rs.getObject(2, OffsetDateTime.class).toInstant()))
+                .optional();
+    }
+
+    /** A filed completion report: its history row and when it was filed. */
+    public record DoneReport(UUID eventId, java.time.Instant at) {
+    }
+
+    /** How many photos or files back the task's reports, whichever way they were stored. */
+    public int countEvidence(UUID orgId, UUID taskId) {
+        return jdbc.sql("""
+                SELECT (SELECT COUNT(*) FROM task_evidence WHERE org_id = :orgId AND task_id = :taskId)
+                     + (SELECT COUNT(*) FROM task_message_evidence WHERE org_id = :orgId AND task_id = :taskId)
+                """)
+                .param("orgId", orgId)
+                .param("taskId", taskId)
+                .query(Integer.class)
+                .single();
+    }
+
+    /**
+     * Records a chat message as evidence of a report.
+     *
+     * @return false when that message already backs a report
+     */
+    boolean insertMessageEvidence(Task task, UUID eventId, MessageEvidence evidence) {
+        return jdbc.sql("""
+                INSERT INTO task_message_evidence (id, org_id, task_id, event_id, channel,
+                                                   provider_message_id, mime_type, created_at)
+                VALUES (:id, :orgId, :taskId, :eventId, :channel, :providerMessageId, :mimeType, :now)
+                ON CONFLICT DO NOTHING
+                """)
+                .param("id", UUID.randomUUID())
+                .param("orgId", task.orgId())
+                .param("taskId", task.id())
+                .param("eventId", eventId)
+                .param("channel", evidence.channel())
+                .param("providerMessageId", evidence.providerMessageId())
+                .param("mimeType", evidence.mimeType())
+                .param("now", OffsetDateTime.now(clock))
+                .update() == 1;
+    }
+
     /**
      * Writes the new state only if nobody changed the task since it was read.
      *

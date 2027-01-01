@@ -1,0 +1,58 @@
+package com.example.siteops.conversation;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.example.siteops.conversation.CommandParser.Parsed;
+import com.example.siteops.conversation.CommandParser.Verb;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+class CommandParserTest {
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', nullValues = "-", value = {
+            "işlerim                          | LIST_MINE | -  | ''",
+            "Yardım                           | HELP      | -  | ''",
+            "kabul 12 yarın                   | ACCEPT    | 12 | yarın",
+            "KABUL #12 15.01                  | ACCEPT    | 12 | 15.01",
+            "kabul yarın                      | ACCEPT    | -  | yarın",
+            "kabul 15.01                      | ACCEPT    | -  | 15.01",
+            "kabul 3 gün                      | ACCEPT    | -  | 3 gün",
+            "kabul 12 3 gün                   | ACCEPT    | 12 | 3 gün",
+            "kabul 12                         | ACCEPT    | 12 | ''",
+            "ret 12 2                         | DECLINE   | 12 | 2",
+            "Reddet 7                         | DECLINE   | 7  | ''",
+            "devret 12 1                      | HAND_UP   | 12 | 1",
+            "Yaptım 12                        | DONE      | 12 | ''",
+            "TAMAMLADIM                       | DONE      | -  | ''",
+            "onay                             | APPROVE   | -  | ''",
+            "Onaylıyorum 4                    | APPROVE   | 4  | ''",
+            "iade 4 3                         | SEND_BACK | 4  | 3",
+            "üstlen 9 cuma                    | TAKE_OVER | 9  | cuma",
+            "süre 9 20.01                     | GIVE_TIME | 9  | 20.01",
+            "ek süre 9 20.01                  | GIVE_TIME | 9  | 20.01",
+            "aktar 9 Zeynep Aksoy             | REASSIGN  | 9  | Zeynep Aksoy",
+            "iptal 9 1                        | CANCEL    | 9  | 1",
+            "iş ver Murat Kaya: 3. kat kalıbı | ASSIGN    | -  | Murat Kaya: 3. kat kalıbı",
+            "İŞ VER Murat: 12 adet kolon      | ASSIGN    | -  | Murat: 12 adet kolon",
+            "ata 12 numara: kalıp             | ASSIGN    | -  | 12 numara: kalıp",
+    })
+    void whatIsTypedBecomesACommand(String typed, Verb verb, Long refNo, String rest) {
+        assertThat(CommandParser.parse(typed)).isEqualTo(new Parsed(verb, refNo, rest));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"merhaba, nasılsınız", "işlerim neler", "onaylar mısınız", "yarın kabul", "12",
+            "kabuledildi", "#12 kabul"})
+    void ordinaryTalkIsNotACommand(String typed) {
+        assertThat(CommandParser.parse(typed).verb()).isEqualTo(Verb.NONE);
+    }
+
+    @Test
+    void nothingTypedIsNothing() {
+        assertThat(CommandParser.parse(null).verb()).isEqualTo(Verb.NONE);
+        assertThat(CommandParser.parse("   ").verb()).isEqualTo(Verb.NONE);
+    }
+}
