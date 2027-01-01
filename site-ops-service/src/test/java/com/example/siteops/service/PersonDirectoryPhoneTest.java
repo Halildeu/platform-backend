@@ -18,9 +18,21 @@ class PersonDirectoryPhoneTest {
             "0090 532 1234567,  905321234567",
             "(0532) 123-45-67,  905321234567",
             "+49 151 23456789,  4915123456789",
+            "+501 6223344,      5016223344",
+            "00501 6223344,     5016223344",
+            "(+501) 622-3344,   5016223344",
+            "532 123 45 67,     905321234567",
     })
     void writtenFormsOfTheSameNumberNormalizeToOneValue(String typed, String expected) {
         assertThat(PersonDirectory.normalizePhone(typed)).isEqualTo(expected);
+    }
+
+    @org.junit.jupiter.api.Test
+    void aNumberWrittenAsInternationalIsNeverCompletedAsALocalOne() {
+        // Same ten digits, two different people: one in country 501, one a
+        // Turkish mobile typed without its zero.
+        assertThat(PersonDirectory.normalizePhone("+501 6223344")).isEqualTo("5016223344");
+        assertThat(PersonDirectory.normalizePhone("501 622 33 44")).isEqualTo("905016223344");
     }
 
     @ParameterizedTest

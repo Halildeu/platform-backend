@@ -138,23 +138,34 @@ public class PersonDirectory {
     }
 
     /**
-     * Digits only, country code first. Accepts what people actually type
-     * ("+90 532 123 45 67", "0532 123 45 67") and refuses anything that does
-     * not come out as a plausible international number.
+     * Digits only, country code first, from what a person typed.
+     *
+     * <p>A number written as international — starting with "+" or "00" — is
+     * complete as it stands and is only stripped of punctuation: "+501 6223344"
+     * is a number in country 501 and stays "5016223344". Only a number written
+     * the national way ("0532 123 45 67", "532 123 45 67") is completed with
+     * Turkey's country code. Mixing the two would turn one person's number
+     * into somebody else's.
      */
     public static String normalizePhone(String raw) {
         if (raw == null) {
             throw new IllegalArgumentException("phone is required");
         }
-        String digits = raw.replaceAll("[^0-9]", "");
-        if (digits.startsWith("00")) {
+        String trimmed = raw.strip().replaceFirst("^[\\s(]+", "");
+        String digits = trimmed.replaceAll("[^0-9]", "");
+        boolean international = trimmed.startsWith("+");
+        if (!international && digits.startsWith("00")) {
             digits = digits.substring(2);
-        } else if (digits.length() == 11 && digits.startsWith("0")) {
-            // Turkish national format: 0 + 10 digits.
-            digits = "90" + digits.substring(1);
-        } else if (digits.length() == 10 && digits.startsWith("5")) {
-            // Turkish mobile typed without the leading zero.
-            digits = "90" + digits;
+            international = true;
+        }
+        if (!international) {
+            if (digits.length() == 11 && digits.startsWith("0")) {
+                // Turkish national format: 0 + 10 digits.
+                digits = "90" + digits.substring(1);
+            } else if (digits.length() == 10 && digits.startsWith("5")) {
+                // Turkish mobile typed without the leading zero.
+                digits = "90" + digits;
+            }
         }
         if (digits.length() < 10 || digits.length() > 15) {
             throw new IllegalArgumentException("phone does not look like a full number");

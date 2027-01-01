@@ -317,6 +317,29 @@ abstract class AbstractChannelIntegrationTest {
     }
 
     @Test
+    void aPersonRegisteredWithAForeignNumberIsRecognisedAndTheLookalikeIsNot() throws Exception {
+        String national = "50" + String.format("%08d", ThreadLocalRandom.current().nextInt(100_000_000));
+        Person abroad = people.add(ORG, "Yurt Dışı Danışman", "+" + national, director.id());
+        assertThat(abroad.phone()).as("stored as written, not completed with 90").isEqualTo(national);
+        String realChat = national + "@c.us";
+        String lookalikeChat = "90" + national + "@c.us";
+        when(gateway.phoneOf(realChat)).thenReturn(Optional.of(national));
+        when(gateway.phoneOf(lookalikeChat)).thenReturn(Optional.of("90" + national));
+
+        deliver(message("A1", realChat, "işlerim")).andExpect(status().isNoContent());
+        deliver(message("A2", lookalikeChat, "işlerim")).andExpect(status().isNoContent());
+        processor.runOnce();
+
+        assertThat(jdbc.sql("SELECT status FROM inbound_message WHERE chat_id = :c")
+                .param("c", realChat).query(String.class).single()).isEqualTo("HANDLED");
+        assertThat(jdbc.sql("SELECT person_id FROM inbound_message WHERE chat_id = :c")
+                .param("c", realChat).query(UUID.class).single()).isEqualTo(abroad.id());
+        assertThat(jdbc.sql("SELECT status FROM inbound_message WHERE chat_id = :c")
+                .param("c", lookalikeChat).query(String.class).single()).isEqualTo("UNKNOWN_SENDER");
+        assertThat(count("outbound_message")).isEqualTo(1);
+    }
+
+    @Test
     void anOversizedCallIsCutOffAtTheLimit() throws Exception {
         byte[] huge = new byte[WahaWebhookController.MAX_BODY_BYTES + 1];
         java.util.Arrays.fill(huge, (byte) ' ');

@@ -13,6 +13,12 @@ spring:
       # it on first boot and every pooled runtime connection still resolves
       # the same non-public schema afterwards.
       connection-init-sql: SET search_path TO ${SITE_OPS_DB_SCHEMA:site_ops_service}, public
+  servlet:
+    multipart:
+      # The service takes no uploads. Left on, every multipart request would be
+      # parsed (up to 10 MiB) before any controller runs, i.e. before the
+      # webhook has checked who is calling.
+      enabled: false
   flyway:
     enabled: true
     default-schema: ${SITE_OPS_DB_SCHEMA:site_ops_service}
