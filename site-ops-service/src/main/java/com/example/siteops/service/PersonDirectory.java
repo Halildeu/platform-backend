@@ -160,6 +160,15 @@ public class PersonDirectory {
         if (!raw.matches("[0-9 +()./-]*")) {
             throw new IllegalArgumentException("phone contains characters that are not accepted");
         }
+        // "+44 (0) 20 …" means "drop this zero when dialling from abroad".
+        // Which digits to drop depends on the country, so it is not guessed:
+        // a bracket that opens with zero after the number has started is
+        // refused, and the number has to be written without it.
+        String unspaced = raw.replace(" ", "");
+        int bracketedZero = unspaced.indexOf("(0");
+        if (bracketedZero > 0 && unspaced.substring(0, bracketedZero).matches(".*[0-9].*")) {
+            throw new IllegalArgumentException("phone has a bracketed zero; write it without");
+        }
         String compact = raw.replaceAll("[ ()./-]", "");
         boolean international = compact.startsWith("+");
         String digits = international ? compact.substring(1) : compact;

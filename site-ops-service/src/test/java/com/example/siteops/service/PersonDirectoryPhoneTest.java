@@ -39,6 +39,8 @@ class PersonDirectoryPhoneTest {
             "000 532 123 45 67",
             "00",
             "tel:+905321234567",
+            "+44 (0) 20 7946 0958",    // which zero to drop depends on the country
+            "0044 (0)20 7946 0958",
     })
     void anythingThatCouldHideHowTheNumberWasWrittenIsRefused(String raw) {
         assertThatThrownBy(() -> PersonDirectory.normalizePhone(raw))
@@ -52,6 +54,8 @@ class PersonDirectoryPhoneTest {
             "90 532 123 45 67,    905321234567",
             "0 (532) 123-45-67,   905321234567",
             "0532.123.45.67,      905321234567",
+            "(0532) 123 45 67,    905321234567",
+            "(0090) 532 123 45 67, 905321234567",
     })
     void theSameTurkishNumberIsTheSameHoweverItIsWritten(String raw, String expected) {
         assertThat(PersonDirectory.normalizePhone(raw)).isEqualTo(expected);
