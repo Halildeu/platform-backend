@@ -28,7 +28,7 @@ public class OutboundStore {
      */
     public void enqueue(UUID orgId, UUID personId, String chatId, String body,
             String replyToProviderId, String dedupeKey, UUID taskId) {
-        enqueue(orgId, personId, chatId, body, replyToProviderId, dedupeKey, taskId, null);
+        enqueue(orgId, personId, chatId, body, replyToProviderId, dedupeKey, taskId, null, null);
     }
 
     /**
@@ -37,15 +37,24 @@ public class OutboundStore {
      */
     public void enqueue(UUID orgId, UUID personId, String chatId, String body,
             String replyToProviderId, String dedupeKey, UUID taskId, PictureRef picture) {
+        enqueue(orgId, personId, chatId, body, replyToProviderId, dedupeKey, taskId, picture, null);
+    }
+
+    /**
+     * As above; {@code replyPrefix} is the start of the command a reply to
+     * this message completes.
+     */
+    public void enqueue(UUID orgId, UUID personId, String chatId, String body,
+            String replyToProviderId, String dedupeKey, UUID taskId, PictureRef picture, String replyPrefix) {
         OffsetDateTime now = OffsetDateTime.now(clock);
         jdbc.sql("""
                 INSERT INTO outbound_message (id, org_id, person_id, channel, chat_id, body,
                                               reply_to_provider_id, dedupe_key, task_id,
-                                              relay_chat_id, relay_provider_message_id, status,
-                                              attempts, next_attempt_at, created_at)
+                                              relay_chat_id, relay_provider_message_id, reply_prefix,
+                                              status, attempts, next_attempt_at, created_at)
                 VALUES (:id, :orgId, :personId, :channel, :chatId, :body,
                         :replyTo, :dedupeKey, :taskId,
-                        :relayChatId, :relayMessageId, 'PENDING', 0, :now, :now)
+                        :relayChatId, :relayMessageId, :replyPrefix, 'PENDING', 0, :now, :now)
                 ON CONFLICT DO NOTHING
                 """)
                 .param("id", UUID.randomUUID())
@@ -59,6 +68,7 @@ public class OutboundStore {
                 .param("taskId", taskId)
                 .param("relayChatId", picture == null ? null : picture.chatId())
                 .param("relayMessageId", picture == null ? null : picture.providerMessageId())
+                .param("replyPrefix", replyPrefix)
                 .param("now", now)
                 .update();
     }
@@ -71,21 +81,40 @@ public class OutboundStore {
      * somebody else.
      */
     public Optional<UUID> findTaskOfSentMessage(UUID orgId, UUID personId, String quotedId) {
+        return ofSentMessage("task_id", orgId, personId, quotedId, rs -> rs.getObject(1, UUID.class));
+    }
+
+    /**
+     * What a message we sent to this person offered or asked for: the start
+     * of the command a reply to it completes. Same matching, same person-only
+     * rule as {@link #findTaskOfSentMessage}.
+     */
+    public Optional<String> findReplyPrefix(UUID orgId, UUID personId, String quotedId) {
+        return ofSentMessage("reply_prefix", orgId, personId, quotedId, rs -> rs.getString(1));
+    }
+
+    private interface Column<T> {
+        T read(java.sql.ResultSet rs) throws java.sql.SQLException;
+    }
+
+    /** {@code column} is one of two names written in this class, never input. */
+    private <T> Optional<T> ofSentMessage(String column, UUID orgId, UUID personId, String quotedId,
+            Column<T> reader) {
         if (quotedId == null || quotedId.isBlank()) {
             return Optional.empty();
         }
         String last = quotedId.substring(quotedId.lastIndexOf('_') + 1);
         boolean plain = last.matches("[A-Za-z0-9]{8,}");
         return jdbc.sql("""
-                SELECT task_id FROM outbound_message
+                SELECT %s FROM outbound_message
                  WHERE org_id = :orgId AND person_id = :personId AND channel = :channel
-                   AND task_id IS NOT NULL
+                   AND %s IS NOT NULL
                    AND (provider_message_id = :quoted
                         OR (:plain = TRUE AND (provider_message_id = :last
                                                OR provider_message_id LIKE :suffix)))
                  ORDER BY created_at DESC
                  LIMIT 1
-                """)
+                """.formatted(column, column))
                 .param("orgId", orgId)
                 .param("personId", personId)
                 .param("channel", InboundStore.CHANNEL)
@@ -93,7 +122,7 @@ public class OutboundStore {
                 .param("plain", plain)
                 .param("last", last)
                 .param("suffix", "%\\_" + last)
-                .query((rs, row) -> rs.getObject(1, UUID.class))
+                .query((rs, row) -> reader.read(rs))
                 .optional();
     }
 

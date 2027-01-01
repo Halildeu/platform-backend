@@ -14,7 +14,12 @@ class CommandParserTest {
     @ParameterizedTest
     @CsvSource(delimiter = '|', nullValues = "-", value = {
             "işlerim                          | LIST_MINE | -  | ''",
-            "Yardım                           | HELP      | -  | ''",
+            "Yardım                           | MENU      | -  | ''",
+            "menü                             | MENU      | -  | ''",
+            "Komutlar                         | HELP      | -  | ''",
+            "Kişiler                          | LIST_PEOPLE | - | ''",
+            "kişi ekle Ali Veli, 0532 123 45 67 | ADD_PERSON | - | Ali Veli, 0532 123 45 67",
+            "Kişi ekle 12 Eylül Usta, 05321234567 | ADD_PERSON | - | 12 Eylül Usta, 05321234567",
             "kabul 12 yarın                   | ACCEPT    | 12 | yarın",
             "KABUL #12 15.01                  | ACCEPT    | 12 | 15.01",
             "kabul yarın                      | ACCEPT    | -  | yarın",
@@ -55,6 +60,24 @@ class CommandParserTest {
             "kabuledildi", "#12 kabul"})
     void ordinaryTalkIsNotACommand(String typed) {
         assertThat(CommandParser.parse(typed).verb()).isEqualTo(Verb.NONE);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', nullValues = "-", value = {
+            // what our message started      | the reply      | what it means
+            "kabul 12                        | yarın          | ACCEPT    | 12 | yarın",
+            "kabul {} yarın                  | 12             | ACCEPT    | 12 | yarın",
+            "kabul                           | 12 cuma        | ACCEPT    | 12 | cuma",
+            "ret 12                          | 2              | DECLINE   | 12 | 2",
+            "devret 12 Zeynep Aksoy          | 2              | HAND_UP   | 12 | Zeynep Aksoy 2",
+            "iş ver                          | Murat Kaya: kalıp | ASSIGN | -  | Murat Kaya: kalıp",
+            "yaptım 12                       | -              | DONE      | 12 | ''",
+            "işlerim                         | ne yazsam olur | LIST_MINE | -  | ''",
+            "kişiler                         | göster         | LIST_PEOPLE | - | ''",
+    })
+    void aReplyCompletesWhatTheQuotedMessageStarted(String prefix, String reply, Verb verb, Long refNo,
+            String rest) {
+        assertThat(CommandParser.parseUnder(prefix, reply)).isEqualTo(new Parsed(verb, refNo, rest));
     }
 
     @Test
