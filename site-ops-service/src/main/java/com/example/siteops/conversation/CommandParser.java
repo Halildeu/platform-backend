@@ -13,7 +13,8 @@ final class CommandParser {
     enum Verb {
         LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, ASK_SUPPORT, DONE, APPROVE, SEND_BACK,
         TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES,
-        MENU, LIST_PEOPLE, ADD_PERSON, NONE
+        MENU, LIST_PEOPLE, ADD_PERSON,
+        NEW_REQUEST, LIST_REQUESTS, ASSIGN_REQUEST, DISMISS_REQUEST, NONE
     }
 
     /**
@@ -32,6 +33,12 @@ final class CommandParser {
     /** What can be done right now, one message each, answered by replying. */
     private static final Set<String> MENU = Set.of("yardim", "menu", "secenekler", "ne yapabilirim");
     private static final Set<String> LIST_PEOPLE = Set.of("kisiler", "kisi listesi", "rehber");
+    private static final Set<String> LIST_REQUESTS =
+            Set.of("talepler", "acik talepler", "bekleyen talepler", "talep listesi");
+    /** Marks an offer that is taken up by saying yes, whatever else the reply might have added. */
+    static final String YES_ONLY = "{-}";
+    private static final Set<String> AGREES = Set.of("evet", "tamam", "olur", "ilet", "gonder", "ok", "okey",
+            "evet ilet", "evet gonder", "kaydet", "kabul");
 
     /** Command words after folding; two-word commands are listed with the space. */
     private static final Map<String, Verb> WORDS = Map.ofEntries(
@@ -51,6 +58,10 @@ final class CommandParser {
             Map.entry("aktar", Verb.REASSIGN),
             Map.entry("iptal", Verb.CANCEL),
             Map.entry("kisi ekle", Verb.ADD_PERSON), Map.entry("kisi kaydet", Verb.ADD_PERSON),
+            Map.entry("talep", Verb.NEW_REQUEST), Map.entry("talep ac", Verb.NEW_REQUEST),
+            Map.entry("talep bildir", Verb.NEW_REQUEST), Map.entry("istek", Verb.NEW_REQUEST),
+            Map.entry("talep ata", Verb.ASSIGN_REQUEST), Map.entry("talep ver", Verb.ASSIGN_REQUEST),
+            Map.entry("talep kapat", Verb.DISMISS_REQUEST),
             Map.entry("foto", Verb.PICTURES), Map.entry("fotograf", Verb.PICTURES),
             Map.entry("fotograflar", Verb.PICTURES), Map.entry("resim", Verb.PICTURES),
             Map.entry("resimler", Verb.PICTURES));
@@ -75,6 +86,9 @@ final class CommandParser {
         if (LIST_PEOPLE.contains(whole)) {
             return new Parsed(Verb.LIST_PEOPLE, null, "");
         }
+        if (LIST_REQUESTS.contains(whole)) {
+            return new Parsed(Verb.LIST_REQUESTS, null, "");
+        }
         String[] words = body.strip().split("\\s+");
         String first = fold(words[0]);
         int used = 1;
@@ -94,7 +108,8 @@ final class CommandParser {
         Long refNo = null;
         // A bare number right after the command is the task number — unless it
         // counts days or weeks ("kabul 3 gün").
-        if (verb != Verb.ASSIGN && verb != Verb.ADD_PERSON && words.length > used && !isCount(words, used)) {
+        if (verb != Verb.ASSIGN && verb != Verb.ADD_PERSON && verb != Verb.NEW_REQUEST
+                && words.length > used && !isCount(words, used)) {
             refNo = refNo(words[used]);
             if (refNo != null) {
                 used++;
@@ -111,17 +126,27 @@ final class CommandParser {
      * go at the end.
      */
     static Parsed parseUnder(String prefix, String body) {
+        String answer = body == null ? "" : body.strip();
+        if (prefix.endsWith(YES_ONLY)) {
+            return agrees(answer)
+                    ? parse(prefix.substring(0, prefix.length() - YES_ONLY.length()).strip())
+                    : new Parsed(Verb.NONE, null, answer);
+        }
         Parsed alone = parse(prefix);
         if (alone.verb() == Verb.LIST_MINE || alone.verb() == Verb.MENU || alone.verb() == Verb.HELP
-                || alone.verb() == Verb.LIST_PEOPLE) {
+                || alone.verb() == Verb.LIST_PEOPLE || alone.verb() == Verb.LIST_REQUESTS) {
             return alone;
         }
-        String answer = body == null ? "" : body.strip();
         return parse(prefix.contains("{}") ? prefix.replace("{}", answer) : prefix + " " + answer);
     }
 
     private static final Set<String> DECLINES = Set.of("hayir", "yok", "vazgec", "vazgectim", "istemiyorum",
             "olmaz", "bosver", "gerek yok", "yanlislikla", "yanlis");
+
+    /** Whether an answer simply says yes. */
+    static boolean agrees(String body) {
+        return body != null && AGREES.contains(fold(body));
+    }
 
     /** Whether an answer turns down what was offered instead of taking it up. */
     static boolean declines(String body) {
@@ -137,7 +162,8 @@ final class CommandParser {
     }
 
     private static Long refNo(String word) {
-        String digits = word.startsWith("#") ? word.substring(1) : word;
+        // "#12" for a task, "T12" for a request; the command says which is meant.
+        String digits = word.matches("(?:#|[tT])[0-9]+") ? word.substring(1) : word;
         if (!digits.matches("[0-9]{1,9}")) {
             return null;
         }

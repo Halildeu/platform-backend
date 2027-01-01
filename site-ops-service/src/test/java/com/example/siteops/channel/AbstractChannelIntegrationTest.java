@@ -213,7 +213,8 @@ abstract class AbstractChannelIntegrationTest {
                 .query(String.class).list())
                 .containsExactlyInAnyOrder(
                         "Üzerinizde bekleyen iş yok.",
-                        "Anlayamadım. Neler yapabileceğinizi görmek için *menü* yazın.");
+                        "Anlayamadım. Neler yapabileceğinizi görmek için *menü* yazın.\n"
+                                + "Bunu *talep* olarak yöneticiye iletmemi isterseniz bu mesajı yanıtlayıp *evet* yazın.");
     }
 
     @Test

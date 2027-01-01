@@ -27,10 +27,15 @@ public class InboundProcessor {
     private final OutboundStore outbound;
     private final SenderResolver senders;
     private final ConversationHandler conversation;
+    private final WahaProperties properties;
+    private final MessagingGateway gateway;
     private final TransactionTemplate transaction;
 
     public InboundProcessor(InboundStore inbound, OutboundStore outbound, SenderResolver senders,
-            ConversationHandler conversation, PlatformTransactionManager transactionManager) {
+            ConversationHandler conversation, WahaProperties properties, MessagingGateway gateway,
+            PlatformTransactionManager transactionManager) {
+        this.properties = properties;
+        this.gateway = gateway;
         this.inbound = inbound;
         this.outbound = outbound;
         this.senders = senders;
@@ -59,11 +64,41 @@ public class InboundProcessor {
         return person.phone() + "@c.us";
     }
 
+    /**
+     * A number outside the directory. What it wrote is never kept in the
+     * inbox; when requests from such numbers are taken, the words live on
+     * only as the request. The number itself is never written to.
+     */
+    private void fromStranger(InboundMessage message) {
+        if (!conversation.acceptsStrangers() || properties.orgId() == null) {
+            inbound.markUnknownSender(message.id());
+            return;
+        }
+        // May call the provider, so it stays outside the database transaction.
+        Optional<String> phone = gateway.phoneOf(message.chatId());
+        transaction.executeWithoutResult(status -> {
+            List<Outgoing> results = conversation.handleStranger(properties.orgId(), message, phone);
+            for (int part = 0; part < results.size(); part++) {
+                Outgoing result = results.get(part);
+                if (result.to() == null) {
+                    continue;
+                }
+                String key = result.dedupeKey() != null ? result.dedupeKey() : "reply:" + message.id() + ":" + part;
+                outbound.enqueue(result.to().orgId(), result.to().id(), directChat(result.to()),
+                        result.text(), null, key, result.taskId(), result.picture(), result.replyPrefix());
+            }
+            if (!inbound.markUnknownSender(message.id())) {
+                // Somebody else finished it first; undo what this attempt recorded.
+                status.setRollbackOnly();
+            }
+        });
+    }
+
     private void handle(InboundMessage message) {
         // May call the provider, so it stays outside the database transaction.
         Optional<Person> sender = senders.resolve(message.chatId());
         if (sender.isEmpty()) {
-            inbound.markUnknownSender(message.id());
+            fromStranger(message);
             return;
         }
         Person person = sender.get();

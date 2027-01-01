@@ -39,6 +39,11 @@ site-ops:
     hmac-key: ${SITE_OPS_WAHA_HMAC_KEY:}
     org-id: ${SITE_OPS_ORG_ID:}
     send-gap: ${SITE_OPS_WAHA_SEND_GAP:1500ms}
+  requests:
+    # Taking requests from numbers that are not in the directory. Off by
+    # default: turning it on keeps what such a number writes (as a request an
+    # admin decides on) together with the number. Nothing is ever sent to it.
+    accept-unregistered: ${SITE_OPS_REQUESTS_ACCEPT_UNREGISTERED:false}
   pictures:
     # Showing a report's pictures to the people who decide on it. Off by
     # default: turning it on makes the gateway download those pictures (only

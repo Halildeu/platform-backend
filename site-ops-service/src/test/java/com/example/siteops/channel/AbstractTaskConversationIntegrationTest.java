@@ -523,6 +523,8 @@ abstract class AbstractTaskConversationIntegrationTest {
     void whatAStrangerWroteIsNotKept() throws Exception {
         String strangerChat = "905559990000@c.us";
         when(gateway.phoneOf(strangerChat)).thenReturn(Optional.of("905559990000"));
+        // Other suites share the database; what matters is that this message adds nothing.
+        long requestsBefore = count("support_request");
         ObjectNode event = envelope("X1", strangerChat, "özel bir mesaj");
         ObjectNode payload = (ObjectNode) event.get("payload");
         payload.put("hasMedia", true);
@@ -540,6 +542,8 @@ abstract class AbstractTaskConversationIntegrationTest {
                   FROM inbound_message
                 """).query(String.class).single().toLowerCase()).isIn("unknown_sender||false", "unknown_sender||f");
         assertThat(count("outbound_message")).isZero();
+        // Requests from outside the directory are not taken unless switched on.
+        assertThat(count("support_request")).isEqualTo(requestsBefore);
     }
 
     // ---------- answering by replying ----------
@@ -553,6 +557,7 @@ abstract class AbstractTaskConversationIntegrationTest {
                                 + "komut yazmanız gerekmez.",
                         "*İşlerim* — bu mesajı yanıtlayın, üzerinizdeki işleri göstereyim.",
                         "*İş ver* — bu mesajı yanıtlayıp yazın: *Ad Soyad: iş tanımı*",
+                        "*Talep bildir* — bir sorunu ya da isteği yöneticiye iletmek için yanıtlayıp yazın.",
                         "*Kişiler* — yanıtlayın, listede kayıtlı kişileri göstereyim.");
 
         // Handing out: only the name and the work are written.
@@ -688,6 +693,8 @@ abstract class AbstractTaskConversationIntegrationTest {
 
         people.setAdmin(ORG, director.id(), true);
         say(director, "menü");
+        // Two people's menus are more than one sending round carries.
+        sender.runOnce();
         sender.runOnce();
         String national = "5" + String.format("%09d", ThreadLocalRandom.current().nextInt(300_000_000, 599_999_999));
         answer(director, "Kemal Usta, " + national, sentId(director, "*Kişi ekle*%"));

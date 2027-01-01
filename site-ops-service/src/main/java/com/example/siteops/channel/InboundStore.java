@@ -106,8 +106,8 @@ public class InboundStore {
      * holds the phone, has not agreed to anything. What stays is that a
      * message arrived, from which address and when.
      */
-    public void markUnknownSender(UUID id) {
-        jdbc.sql("""
+    public boolean markUnknownSender(UUID id) {
+        return jdbc.sql("""
                 UPDATE inbound_message
                    SET status = 'UNKNOWN_SENDER', handled_at = :now, body = NULL, media_url = NULL,
                        media_mime = NULL, reply_to_provider_id = NULL, has_media = FALSE
@@ -115,7 +115,7 @@ public class InboundStore {
                 """)
                 .param("now", OffsetDateTime.now(clock))
                 .param("id", id)
-                .update();
+                .update() == 1;
     }
 
     /** A photo or file a person sent that does not back any report yet. */

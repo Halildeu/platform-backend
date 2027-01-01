@@ -47,6 +47,21 @@ public class TaskService {
     public Task assign(
             UUID orgId, TaskKind kind, String title, String description,
             UUID assignerId, UUID assigneeId, UUID closureApproverId) {
+        return assign(orgId, kind, title, description, assignerId, assigneeId, closureApproverId, null);
+    }
+
+    /**
+     * As above, with the date the assigner wants it by. It is a proposal: the
+     * task is still only handed out, and whoever receives it commits to a
+     * date of their own choosing when they accept.
+     */
+    @Transactional
+    public Task assign(
+            UUID orgId, TaskKind kind, String title, String description,
+            UUID assignerId, UUID assigneeId, UUID closureApproverId, LocalDate proposedDue) {
+        if (proposedDue != null && proposedDue.isBefore(today())) {
+            throw new IllegalArgumentException("proposed date is in the past");
+        }
         if (title == null || title.isBlank()) {
             throw new IllegalArgumentException("title is required");
         }
@@ -57,10 +72,10 @@ public class TaskService {
         }
         Task task = new Task(
                 UUID.randomUUID(), orgId, tasks.nextRefNo(orgId), kind, title.strip(),
-                TaskStatus.ASSIGNED, assignerId, assigneeId, closureApproverId, null, null, 0L);
+                TaskStatus.ASSIGNED, assignerId, assigneeId, closureApproverId, null, proposedDue, 0L);
         tasks.insert(task, description == null || description.isBlank() ? null : description.strip());
         tasks.insertEvent(
-                new TaskTransition(task, TaskEventType.ASSIGNED, assignerId, null, null, assigneeId, null),
+                new TaskTransition(task, TaskEventType.ASSIGNED, assignerId, null, null, assigneeId, proposedDue),
                 null);
         return task;
     }

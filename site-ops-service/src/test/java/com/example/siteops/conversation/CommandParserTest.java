@@ -18,6 +18,11 @@ class CommandParserTest {
             "menü                             | MENU      | -  | ''",
             "Komutlar                         | HELP      | -  | ''",
             "Kişiler                          | LIST_PEOPLE | - | ''",
+            "Talepler                         | LIST_REQUESTS | - | ''",
+            "talep 3 numaralı vinç arızalı     | NEW_REQUEST | - | 3 numaralı vinç arızalı",
+            "Talep ata T7 Ali Veli, yarın      | ASSIGN_REQUEST | 7 | Ali Veli, yarın",
+            "talep ata Ali Veli                | ASSIGN_REQUEST | - | Ali Veli",
+            "talep kapat 7                     | DISMISS_REQUEST | 7 | ''",
             "kişi ekle Ali Veli, 0532 123 45 67 | ADD_PERSON | - | Ali Veli, 0532 123 45 67",
             "Kişi ekle 12 Eylül Usta, 05321234567 | ADD_PERSON | - | 12 Eylül Usta, 05321234567",
             "kabul 12 yarın                   | ACCEPT    | 12 | yarın",
@@ -74,6 +79,11 @@ class CommandParserTest {
             "yaptım 12                       | -              | DONE      | 12 | ''",
             "işlerim                         | ne yazsam olur | LIST_MINE | -  | ''",
             "kişiler                         | göster         | LIST_PEOPLE | - | ''",
+            "talep ata 7                     | Ali Veli, yarın | ASSIGN_REQUEST | 7 | Ali Veli, yarın",
+            "talep ata {} Ali Veli           | 7              | ASSIGN_REQUEST | 7 | Ali Veli",
+            "talep ata                       | 7 Ali Veli, cuma | ASSIGN_REQUEST | 7 | Ali Veli, cuma",
+            "talep asansör bozuk {-}         | Evet           | NEW_REQUEST | - | asansör bozuk",
+            "talep asansör bozuk {-}         | bilmem         | NONE      | -  | bilmem",
     })
     void aReplyCompletesWhatTheQuotedMessageStarted(String prefix, String reply, Verb verb, Long refNo,
             String rest) {
