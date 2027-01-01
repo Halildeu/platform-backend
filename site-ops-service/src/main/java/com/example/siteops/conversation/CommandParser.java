@@ -11,7 +11,7 @@ import java.util.Set;
 final class CommandParser {
 
     enum Verb {
-        LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, DONE, APPROVE, SEND_BACK,
+        LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, ASK_SUPPORT, DONE, APPROVE, SEND_BACK,
         TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, NONE
     }
 
@@ -35,6 +35,7 @@ final class CommandParser {
             Map.entry("kabul", Verb.ACCEPT), Map.entry("aliyorum", Verb.ACCEPT),
             Map.entry("ret", Verb.DECLINE), Map.entry("red", Verb.DECLINE), Map.entry("reddet", Verb.DECLINE),
             Map.entry("devret", Verb.HAND_UP),
+            Map.entry("destek", Verb.ASK_SUPPORT), Map.entry("destek iste", Verb.ASK_SUPPORT),
             Map.entry("yaptim", Verb.DONE), Map.entry("tamamladim", Verb.DONE),
             Map.entry("bitti", Verb.DONE), Map.entry("bitirdim", Verb.DONE), Map.entry("tamamlandi", Verb.DONE),
             Map.entry("onay", Verb.APPROVE), Map.entry("onayla", Verb.APPROVE),

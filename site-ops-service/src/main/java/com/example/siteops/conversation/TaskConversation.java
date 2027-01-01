@@ -59,6 +59,7 @@ public class TaskConversation implements ConversationHandler {
     private static final int MAX_TITLE = 300;
     private static final Pattern TRAILING_APPROVER =
             Pattern.compile("(?is)^(.*?)[\\s,;]+onay\\s*:\\s*(.+)$");
+    private static final Pattern TRAILING_NUMBER = Pattern.compile("(?s)^(.*?)\\s*\\b([0-9]{1,2})$");
     private static final List<TaskStatus> OPEN_FOR_HOLDER =
             Arrays.stream(TaskStatus.values()).filter(TaskStatus::isOpenForHolder).toList();
 
@@ -72,6 +73,7 @@ public class TaskConversation implements ConversationHandler {
             *kabul 12 yarın* — işi kabul eder, termin verir (yarın, cuma, 3 gün, 15.01)
             *ret 12* — işi reddeder
             *devret 12* — işi üst amirinize devreder
+            *destek 12 Ad Soyad* — işi, destek istediğiniz kişiye iletir (listede kayıtlı herkes olabilir)
             *yaptım 12* — fotoğrafla birlikte, işi tamamlandı bildirir
             *onay 12* — tamamlanan işi onaylar
             *iade 12* — tamamlanan işi düzeltme için geri gönderir
@@ -298,16 +300,44 @@ public class TaskConversation implements ConversationHandler {
                         + "\nBaşkasına vermek için: *aktar " + no + " Ad Soyad* · Geri çekmek için: *iptal " + no + "*",
                         task);
             }
-            case HAND_UP -> {
-                ReasonCode reason = reason(rest, ReasonCode.Use.CANNOT_DO);
-                if (reason == null) {
-                    return say(reasonList("devret", no, ReasonCode.Use.CANNOT_DO));
+            case HAND_UP, ASK_SUPPORT -> {
+                // "devret 12", "devret 12 2", "destek 12 Ad Soyad", "devret 12 Ad Soyad 2":
+                // a trailing number picks the reason, anything before it names the person.
+                String typedName = rest;
+                ReasonCode reason = null;
+                Matcher trailing = TRAILING_NUMBER.matcher(rest);
+                if (trailing.matches()) {
+                    typedName = trailing.group(1);
+                    reason = reason(trailing.group(2), ReasonCode.Use.CANNOT_DO);
+                    if (reason == null) {
+                        // A number that picks no reason is not quietly dropped.
+                        return say(reasonList(word(parsed.verb()), no, typedName, ReasonCode.Use.CANNOT_DO));
+                    }
                 }
-                Task after = taskService.escalate(org, task.id(), sender.id(), reason);
-                String superior = name(org, after.assigneeId());
-                out.add(Outgoing.reply("*#" + no + "* " + superior + " adlı üst amirinize devredildi ("
-                        + Texts.reason(reason) + ").", task.id()));
-                tell(out, sender, after.assigneeId(), "*#" + no + "* size devredildi — " + sender.fullName()
+                typedName = typedName.strip();
+                Person named = null;
+                if (!typedName.isEmpty()) {
+                    Who found = who(org, typedName);
+                    if (found.person() == null) {
+                        return say(found.problem());
+                    }
+                    named = found.person();
+                }
+                if (reason == null && parsed.verb() == Verb.ASK_SUPPORT) {
+                    reason = ReasonCode.NEEDS_SUPPORT;
+                }
+                if (reason == null) {
+                    return say(reasonList("devret", no, typedName, ReasonCode.Use.CANNOT_DO));
+                }
+                Task after = named == null
+                        ? taskService.escalate(org, task.id(), sender.id(), reason)
+                        : taskService.handTo(org, task.id(), sender.id(), reason, named.id());
+                String receiver = name(org, after.assigneeId());
+                out.add(Outgoing.reply("*#" + no + "* " + receiver + " adlı "
+                        + (named == null ? "üst amirinize devredildi" : "kişiye iletildi")
+                        + " (" + Texts.reason(reason) + ").", task.id()));
+                tell(out, sender, after.assigneeId(), "*#" + no + "* size "
+                        + (named == null ? "devredildi" : "iletildi") + " — " + sender.fullName()
                         + ": " + Texts.reason(reason) + "\n" + task.title()
                         + (task.dueDate() == null ? "" : "\nMevcut termin: " + DAY.format(task.dueDate()))
                         + "\nKendiniz yapacaksanız: *üstlen " + no + " cuma*"
@@ -315,8 +345,9 @@ public class TaskConversation implements ConversationHandler {
                         + "\nEk süre verip geri göndermek için: *süre " + no + " 20.01*"
                         + "\nSiz de üstünüze: *devret " + no + "*", task);
                 if (!task.assignerId().equals(after.assigneeId())) {
-                    tell(out, sender, task.assignerId(), "*#" + no + "* üst amire devredildi: "
-                            + sender.fullName() + " → " + superior + " (" + Texts.reason(reason) + ")\n"
+                    tell(out, sender, task.assignerId(), "*#" + no + "* "
+                            + (named == null ? "üst amire devredildi" : "başkasına iletildi") + ": "
+                            + sender.fullName() + " → " + receiver + " (" + Texts.reason(reason) + ")\n"
                             + task.title(), task);
                 }
             }
@@ -519,7 +550,7 @@ public class TaskConversation implements ConversationHandler {
         UUID me = sender.id();
         return switch (verb) {
             case ACCEPT, DECLINE -> tasks.findHeldBy(org, me, List.of(TaskStatus.ASSIGNED));
-            case HAND_UP -> tasks.findHeldBy(org, me, OPEN_FOR_HOLDER);
+            case HAND_UP, ASK_SUPPORT -> tasks.findHeldBy(org, me, OPEN_FOR_HOLDER);
             case DONE -> tasks.findHeldBy(org, me, List.of(TaskStatus.ACCEPTED, TaskStatus.RETURNED));
             case APPROVE, SEND_BACK -> {
                 List<Task> all = new ArrayList<>(tasks.findAwaitingReviewBy(org, me));
@@ -599,10 +630,20 @@ public class TaskConversation implements ConversationHandler {
         return index >= 1 && index <= list.size() ? list.get(index - 1) : null;
     }
 
+    private static String word(Verb verb) {
+        return verb == Verb.ASK_SUPPORT ? "destek" : "devret";
+    }
+
     private static String reasonList(String word, long no, ReasonCode.Use use) {
+        return reasonList(word, no, "", use);
+    }
+
+    /** @param name the person already typed, repeated in the example so it is not lost when they answer */
+    private static String reasonList(String word, long no, String name, ReasonCode.Use use) {
         List<ReasonCode> list = Texts.reasons(use);
+        String who = name == null || name.isBlank() ? "" : " " + name.replaceAll("\\s+", " ").strip();
         StringBuilder text = new StringBuilder("*#").append(no).append("* için neden seçin; numarasıyla yazın, ör. *")
-                .append(word).append(' ').append(no).append(" 1*:");
+                .append(word).append(' ').append(no).append(who).append(" 1*:");
         for (int i = 0; i < list.size(); i++) {
             text.append('\n').append(i + 1).append(" — ").append(Texts.reason(list.get(i)));
         }

@@ -319,6 +319,73 @@ abstract class AbstractTaskConversationIntegrationTest {
     }
 
     @Test
+    void supportIsAskedFromWhoeverIsNamedSuperiorOrNot() throws Exception {
+        Task task = accepted("Perde betonu");
+        long no = task.refNo();
+
+        // Zeynep is not above Murat; being in the directory is what counts.
+        say(engineer, "destek " + no + " Zeynep Aksoy");
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ESCALATED);
+        assertThat(reload(task).assigneeId()).isEqualTo(quality.id());
+        assertThat(lastReason(task)).isEqualTo("NEEDS_SUPPORT");
+        assertThat(lastTo(engineer)).isEqualTo("*#" + no + "* Zeynep Aksoy adlı kişiye iletildi (Destek gerekiyor).");
+        assertThat(lastTo(quality)).startsWith("*#" + no + "* size iletildi — Murat Kaya: Destek gerekiyor\nPerde betonu");
+        assertThat(lastTo(director)).startsWith("*#" + no + "* başkasına iletildi: Murat Kaya → Zeynep Aksoy");
+
+        // Whoever received it decides, the way a superior would.
+        say(quality, "süre " + no + " " + DAY.format(tasks.today().plusDays(9)));
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ACCEPTED);
+        assertThat(reload(task).assigneeId()).isEqualTo(engineer.id());
+    }
+
+    @Test
+    void handingOnToANamedPersonTakesTheReasonTypedAndAsksWhenThereIsNone() throws Exception {
+        Task task = accepted("Perde betonu");
+        long no = task.refNo();
+
+        say(engineer, "devret " + no + " zeynep");
+        assertThat(lastTo(engineer)).startsWith("*#" + no + "* için neden seçin; numarasıyla yazın, ör. *devret "
+                + no + " zeynep 1*:");
+        say(engineer, "devret " + no + " zeynep 9");
+        assertThat(lastTo(engineer)).startsWith("*#" + no + "* için neden seçin");
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ACCEPTED);
+
+        say(engineer, "devret " + no + " zeynep 2");
+        assertThat(reload(task).assigneeId()).isEqualTo(quality.id());
+        assertThat(lastReason(task)).isEqualTo("NO_AUTHORITY");
+    }
+
+    @Test
+    void supportCannotBeAskedFromSomebodyOutsideTheListOrFromOneself() throws Exception {
+        Task task = accepted("Perde betonu");
+        long no = task.refNo();
+        people.setActive(ORG, foreman.id(), false);
+
+        say(engineer, "destek " + no + " Ahmet Usta");
+        assertThat(lastTo(engineer)).isEqualTo("\"Ahmet Usta\" adında kayıtlı kişi bulunamadı.");
+        // Somebody who has left is not in the list any more.
+        say(engineer, "destek " + no + " Murat Yıldız");
+        assertThat(lastTo(engineer)).isEqualTo("\"Murat Yıldız\" adında kayıtlı kişi bulunamadı.");
+        say(engineer, "destek " + no + " Murat Kaya");
+        assertThat(lastTo(engineer)).isEqualTo("*#" + no + "* İş zaten o kişide.");
+
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ACCEPTED);
+        assertThat(reload(task).assigneeId()).isEqualTo(engineer.id());
+        assertThat(allTo(quality)).isEmpty();
+    }
+
+    @Test
+    void somebodyAtTheTopCanStillAskANamedPersonForSupport() throws Exception {
+        say(quality, "iş ver Halil Demir: Hakediş onayı");
+        Task task = onlyTask();
+
+        say(director, "destek " + task.refNo() + " Murat Kaya");
+
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ESCALATED);
+        assertThat(reload(task).assigneeId()).isEqualTo(engineer.id());
+    }
+
+    @Test
     void somebodyWithNobodyAboveThemIsToldSo() throws Exception {
         say(quality, "iş ver Halil Demir: Hakediş onayı");
         Task task = onlyTask();
@@ -482,6 +549,11 @@ abstract class AbstractTaskConversationIntegrationTest {
     private Task accepted(String title) {
         Task task = assigned(title);
         return tasks.apply(ORG, task.id(), new TaskCommand.Accept(engineer.id(), tasks.today().plusDays(2)));
+    }
+
+    private String lastReason(Task task) {
+        return jdbc.sql("SELECT reason_code FROM task_event WHERE task_id = :t ORDER BY created_at DESC, id DESC LIMIT 1")
+                .param("t", task.id()).query(String.class).single();
     }
 
     private Task reload(Task task) {
