@@ -11,5 +11,6 @@ public record InboundMessage(
         String mediaUrl,
         String mediaMime,
         String replyToProviderId,
+        boolean hasMedia,
         int attempts) {
 }

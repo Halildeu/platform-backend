@@ -13,7 +13,7 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class InboundStore {
 
-    static final String CHANNEL = "WHATSAPP";
+    public static final String CHANNEL = "WHATSAPP";
     /** After this many failed tries a message is set aside for a person to look at. */
     static final int MAX_ATTEMPTS = 8;
     private static final int MAX_BODY_CHARS = 8000;
@@ -33,15 +33,15 @@ public class InboundStore {
      */
     public boolean insertIfNew(
             String providerMessageId, String chatId, String body,
-            String mediaUrl, String mediaMime, String replyToProviderId, Instant sentAt) {
+            String mediaUrl, String mediaMime, boolean hasMedia, String replyToProviderId, Instant sentAt) {
         OffsetDateTime now = OffsetDateTime.now(clock);
         String stored = body != null && body.length() > MAX_BODY_CHARS ? body.substring(0, MAX_BODY_CHARS) : body;
         int rows = jdbc.sql("""
                 INSERT INTO inbound_message (id, channel, provider_message_id, chat_id, body, media_url,
-                                             media_mime, reply_to_provider_id, sent_at, received_at,
-                                             status, attempts, next_attempt_at)
+                                             media_mime, has_media, reply_to_provider_id, sent_at,
+                                             received_at, status, attempts, next_attempt_at)
                 VALUES (:id, :channel, :providerMessageId, :chatId, :body, :mediaUrl,
-                        :mediaMime, :replyTo, :sentAt, :now, 'NEW', 0, :now)
+                        :mediaMime, :hasMedia, :replyTo, :sentAt, :now, 'NEW', 0, :now)
                 ON CONFLICT DO NOTHING
                 """)
                 .param("id", UUID.randomUUID())
@@ -51,6 +51,7 @@ public class InboundStore {
                 .param("body", stored)
                 .param("mediaUrl", mediaUrl)
                 .param("mediaMime", mediaMime)
+                .param("hasMedia", hasMedia)
                 .param("replyTo", replyToProviderId)
                 .param("sentAt", OffsetDateTime.ofInstant(sentAt, ZoneOffset.UTC))
                 .param("now", now)
@@ -62,7 +63,7 @@ public class InboundStore {
     public List<InboundMessage> findDue(int limit) {
         return jdbc.sql("""
                 SELECT id, provider_message_id, chat_id, body, media_url, media_mime,
-                       reply_to_provider_id, attempts
+                       reply_to_provider_id, has_media, attempts
                   FROM inbound_message
                  WHERE status = 'NEW' AND next_attempt_at <= :now
                  ORDER BY received_at, id
@@ -78,6 +79,7 @@ public class InboundStore {
                         rs.getString("media_url"),
                         rs.getString("media_mime"),
                         rs.getString("reply_to_provider_id"),
+                        rs.getBoolean("has_media"),
                         rs.getInt("attempts")))
                 .list();
     }
@@ -97,14 +99,50 @@ public class InboundStore {
                 .update() == 1;
     }
 
+    /**
+     * Sets aside a message from somebody who is not in the directory, and
+     * drops what they wrote. The number is not a dedicated one by nature:
+     * whoever writes to it, a wrong number or a private contact of whoever
+     * holds the phone, has not agreed to anything. What stays is that a
+     * message arrived, from which address and when.
+     */
     public void markUnknownSender(UUID id) {
         jdbc.sql("""
-                UPDATE inbound_message SET status = 'UNKNOWN_SENDER', handled_at = :now
+                UPDATE inbound_message
+                   SET status = 'UNKNOWN_SENDER', handled_at = :now, body = NULL, media_url = NULL,
+                       media_mime = NULL, reply_to_provider_id = NULL, has_media = FALSE
                  WHERE id = :id AND status = 'NEW'
                 """)
                 .param("now", OffsetDateTime.now(clock))
                 .param("id", id)
                 .update();
+    }
+
+    /** A photo or file a person sent that does not back any report yet. */
+    public record UnusedMedia(String providerMessageId, String mimeType) {
+    }
+
+    /**
+     * Photos and files this person sent since the given moment that no report
+     * uses yet, oldest first. Voice notes are left out: they show nothing.
+     */
+    public List<UnusedMedia> findUnusedMedia(UUID orgId, UUID personId, Instant since) {
+        return jdbc.sql("""
+                SELECT m.provider_message_id, m.media_mime
+                  FROM inbound_message m
+                 WHERE m.org_id = :orgId AND m.person_id = :personId AND m.status = 'HANDLED'
+                   AND m.has_media = TRUE AND m.received_at >= :since
+                   AND (m.media_mime IS NULL OR LOWER(m.media_mime) NOT LIKE 'audio/%')
+                   AND NOT EXISTS (SELECT 1 FROM task_message_evidence e
+                                    WHERE e.channel = m.channel
+                                      AND e.provider_message_id = m.provider_message_id)
+                 ORDER BY m.received_at, m.id
+                """)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .param("since", OffsetDateTime.ofInstant(since, ZoneOffset.UTC))
+                .query((rs, row) -> new UnusedMedia(rs.getString(1), rs.getString(2)))
+                .list();
     }
 
     /** Records a failed try and schedules the next one, doubling the wait each time. */

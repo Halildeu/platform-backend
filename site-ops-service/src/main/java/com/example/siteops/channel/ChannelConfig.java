@@ -58,8 +58,11 @@ public class ChannelConfig {
         private final WahaProperties properties;
         private final InboundProcessor processor;
         private final OutboundSender sender;
+        private final DailyDigest digest;
 
-        Polling(WahaProperties properties, InboundProcessor processor, OutboundSender sender) {
+        Polling(WahaProperties properties, InboundProcessor processor, OutboundSender sender,
+                DailyDigest digest) {
+            this.digest = digest;
             this.properties = properties;
             this.processor = processor;
             this.sender = sender;
@@ -72,6 +75,14 @@ public class ChannelConfig {
             }
             processor.runOnce();
             sender.runOnce();
+        }
+
+        @Scheduled(fixedDelayString = "${site-ops.digest.check-interval-ms:60000}")
+        void digestTick() {
+            if (!properties.enabled()) {
+                return;
+            }
+            digest.runOnce();
         }
     }
 }

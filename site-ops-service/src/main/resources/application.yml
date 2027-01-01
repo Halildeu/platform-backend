@@ -39,6 +39,13 @@ site-ops:
     hmac-key: ${SITE_OPS_WAHA_HMAC_KEY:}
     org-id: ${SITE_OPS_ORG_ID:}
     send-gap: ${SITE_OPS_WAHA_SEND_GAP:1500ms}
+  digest:
+    # The morning summary: on these days, from this hour (site time) and for
+    # the window after it, everybody with something waiting is told once.
+    enabled: ${SITE_OPS_DIGEST_ENABLED:true}
+    time: ${SITE_OPS_DIGEST_TIME:08:30}
+    window: ${SITE_OPS_DIGEST_WINDOW:PT3H}
+    days: ${SITE_OPS_DIGEST_DAYS:MONDAY,TUESDAY,WEDNESDAY,THURSDAY,FRIDAY,SATURDAY}
 
 server:
   port: ${SERVER_PORT:8102}

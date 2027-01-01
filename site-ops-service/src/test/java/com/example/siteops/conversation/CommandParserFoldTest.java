@@ -5,7 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
-class OpenTasksConversationFoldTest {
+class CommandParserFoldTest {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
@@ -18,6 +18,6 @@ class OpenTasksConversationFoldTest {
             "AÇIK İŞLERİM     | acik islerim",
     })
     void waysOfTypingTheSameWordsBecomeOneValue(String typed, String expected) {
-        assertThat(OpenTasksConversation.fold(typed)).isEqualTo(expected);
+        assertThat(CommandParser.fold(typed)).isEqualTo(expected);
     }
 }
