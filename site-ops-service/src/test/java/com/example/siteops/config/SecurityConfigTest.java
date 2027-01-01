@@ -25,6 +25,17 @@ class SecurityConfigTest {
     }
 
     @Test
+    void theWebhookIsClosedWhileTheChannelIsOff() throws Exception {
+        // Reachable through the filter chain, but with no key configured it
+        // lets nothing in, signed or not.
+        mvc.perform(post("/internal/channel/waha/webhook")
+                        .contentType("application/json").content("{\"event\":\"message\"}")
+                        .header("X-Webhook-Hmac", "00").header("X-Webhook-Hmac-Algorithm", "sha512"))
+                .andExpect(status().isServiceUnavailable());
+        mvc.perform(get("/internal/channel/waha/webhook")).andExpect(status().isForbidden());
+    }
+
+    @Test
     void everyOtherPathIsRefused() throws Exception {
         mvc.perform(get("/api/v1/site-ops/tasks")).andExpect(status().isForbidden());
         mvc.perform(post("/internal/anything")).andExpect(status().isForbidden());

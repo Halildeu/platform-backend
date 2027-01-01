@@ -263,8 +263,8 @@ jobs:
     timeout-minutes: 15
     # full-reactor-build runs with -DskipTests, so without this lane the
     # lifecycle rules (who may accept, hand up, review, close) never execute in CI.
-    # The storage contract runs twice: on H2 and, through Testcontainers, on a
-    # real PostgreSQL with the production schema settings.
+    # The storage and channel suites run twice: on H2 and, through
+    # Testcontainers, on a real PostgreSQL with the production schema settings.
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -276,21 +276,31 @@ jobs:
           cache: 'maven'
       - name: Run site-ops-service tests
         run: ./mvnw -pl site-ops-service -am test
-      - name: Prove the storage contract ran on PostgreSQL
-        # A skipped suite is green in Surefire. Read the report instead of
-        # trusting the exit code: the PostgreSQL run must have executed tests
-        # and skipped none.
+      - name: Prove the PostgreSQL suites really ran
+        # A skipped suite is green in Surefire. Read the reports instead of
+        # trusting the exit code: every suite that is meant for PostgreSQL
+        # must have executed tests and skipped none.
         run: |
           set -euo pipefail
-          report=$(ls site-ops-service/target/surefire-reports/TEST-com.example.siteops.service.TaskServicePostgresIntegrationTest*.xml)
-          python3 - "$report" <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          suite = ET.parse(sys.argv[1]).getroot()
-          tests, skipped = int(suite.get("tests")), int(suite.get("skipped"))
-          failed = int(suite.get("failures")) + int(suite.get("errors"))
-          print(f"PostgreSQL storage contract: tests={tests} skipped={skipped} failed={failed}")
-          if tests == 0 or skipped != 0 or failed != 0:
-              sys.exit("storage contract did not fully run on PostgreSQL")
+          python3 - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          expected = {
+              "com.example.siteops.service.TaskServicePostgresIntegrationTest",
+              "com.example.siteops.channel.ChannelPostgresIntegrationTest",
+          }
+          seen = set()
+          for path in glob.glob("site-ops-service/target/surefire-reports/TEST-*PostgresIntegrationTest*.xml"):
+              suite = ET.parse(path).getroot()
+              name = suite.get("name").split("(")[0]
+              tests, skipped = int(suite.get("tests")), int(suite.get("skipped"))
+              failed = int(suite.get("failures")) + int(suite.get("errors"))
+              print(f"{name}: tests={tests} skipped={skipped} failed={failed}")
+              if tests == 0 or skipped != 0 or failed != 0:
+                  sys.exit(f"{name} did not fully run on PostgreSQL")
+              seen.add(name)
+          if seen != expected:
+              sys.exit(f"PostgreSQL suites differ from the expected set: missing={sorted(expected - seen)} "
+                       f"unlisted={sorted(seen - expected)}")
           PY
 
   transcript-service-test:
