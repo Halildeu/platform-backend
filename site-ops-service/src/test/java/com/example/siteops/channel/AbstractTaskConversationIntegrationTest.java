@@ -523,6 +523,8 @@ abstract class AbstractTaskConversationIntegrationTest {
     void whatAStrangerWroteIsNotKept() throws Exception {
         String strangerChat = "905559990000@c.us";
         when(gateway.phoneOf(strangerChat)).thenReturn(Optional.of("905559990000"));
+        // Other suites share the database; what matters is that this message adds nothing.
+        long requestsBefore = count("support_request");
         ObjectNode event = envelope("X1", strangerChat, "özel bir mesaj");
         ObjectNode payload = (ObjectNode) event.get("payload");
         payload.put("hasMedia", true);
@@ -541,7 +543,7 @@ abstract class AbstractTaskConversationIntegrationTest {
                 """).query(String.class).single().toLowerCase()).isIn("unknown_sender||false", "unknown_sender||f");
         assertThat(count("outbound_message")).isZero();
         // Requests from outside the directory are not taken unless switched on.
-        assertThat(count("support_request")).isZero();
+        assertThat(count("support_request")).isEqualTo(requestsBefore);
     }
 
     // ---------- answering by replying ----------
