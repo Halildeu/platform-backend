@@ -36,6 +36,7 @@ on:
           - audit-event-consumer-service
           - ethics-service
           - budget-service
+          - site-ops-service
 
 permissions:
   id-token: write
@@ -74,6 +75,7 @@ jobs:
           - audit-event-consumer-service
           - ethics-service
           - budget-service
+          - site-ops-service
 
     steps:
       - name: Checkout

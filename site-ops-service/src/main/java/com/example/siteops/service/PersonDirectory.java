@@ -1,0 +1,96 @@
+package com.example.siteops.service;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Clock;
+import java.time.OffsetDateTime;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class PersonDirectory {
+
+    private final JdbcClient jdbc;
+    private final Clock clock;
+
+    public PersonDirectory(JdbcClient jdbc, Clock clock) {
+        this.jdbc = jdbc;
+        this.clock = clock;
+    }
+
+    public Person add(UUID orgId, String fullName, String phone, UUID managerId) {
+        String digits = normalizePhone(phone);
+        UUID id = UUID.randomUUID();
+        jdbc.sql("""
+                INSERT INTO person (id, org_id, full_name, phone, manager_id, active, created_at)
+                VALUES (:id, :orgId, :fullName, :phone, :managerId, TRUE, :now)
+                """)
+                .param("id", id)
+                .param("orgId", orgId)
+                .param("fullName", fullName)
+                .param("phone", digits)
+                .param("managerId", managerId)
+                .param("now", OffsetDateTime.now(clock))
+                .update();
+        return new Person(id, orgId, fullName, digits, managerId, true);
+    }
+
+    public Optional<Person> find(UUID orgId, UUID personId) {
+        return jdbc.sql("""
+                SELECT id, org_id, full_name, phone, manager_id, active
+                  FROM person WHERE org_id = :orgId AND id = :id
+                """)
+                .param("orgId", orgId)
+                .param("id", personId)
+                .query(PersonDirectory::map)
+                .optional();
+    }
+
+    public Optional<Person> findByPhone(UUID orgId, String phone) {
+        return jdbc.sql("""
+                SELECT id, org_id, full_name, phone, manager_id, active
+                  FROM person WHERE org_id = :orgId AND phone = :phone
+                """)
+                .param("orgId", orgId)
+                .param("phone", normalizePhone(phone))
+                .query(PersonDirectory::map)
+                .optional();
+    }
+
+    private static Person map(ResultSet rs, int row) throws SQLException {
+        return new Person(
+                rs.getObject("id", UUID.class),
+                rs.getObject("org_id", UUID.class),
+                rs.getString("full_name"),
+                rs.getString("phone"),
+                rs.getObject("manager_id", UUID.class),
+                rs.getBoolean("active"));
+    }
+
+    /**
+     * Digits only, country code first. Accepts what people actually type
+     * ("+90 532 123 45 67", "0532 123 45 67") and refuses anything that does
+     * not come out as a plausible international number.
+     */
+    public static String normalizePhone(String raw) {
+        if (raw == null) {
+            throw new IllegalArgumentException("phone is required");
+        }
+        String digits = raw.replaceAll("[^0-9]", "");
+        if (digits.startsWith("00")) {
+            digits = digits.substring(2);
+        } else if (digits.length() == 11 && digits.startsWith("0")) {
+            // Turkish national format: 0 + 10 digits.
+            digits = "90" + digits.substring(1);
+        } else if (digits.length() == 10 && digits.startsWith("5")) {
+            // Turkish mobile typed without the leading zero.
+            digits = "90" + digits;
+        }
+        if (digits.length() < 10 || digits.length() > 15) {
+            throw new IllegalArgumentException("phone does not look like a full number");
+        }
+        return digits;
+    }
+}
