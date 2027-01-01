@@ -13,12 +13,32 @@ spring:
       # it on first boot and every pooled runtime connection still resolves
       # the same non-public schema afterwards.
       connection-init-sql: SET search_path TO ${SITE_OPS_DB_SCHEMA:site_ops_service}, public
+  servlet:
+    multipart:
+      # The service takes no uploads. Left on, every multipart request would be
+      # parsed (up to 10 MiB) before any controller runs, i.e. before the
+      # webhook has checked who is calling.
+      enabled: false
   flyway:
     enabled: true
     default-schema: ${SITE_OPS_DB_SCHEMA:site_ops_service}
     schemas: ${SITE_OPS_DB_SCHEMA:site_ops_service}
     table: site_ops_flyway_history
     locations: classpath:db/migration
+
+site-ops:
+  # "Today" for due dates is the site's calendar day.
+  zone: ${SITE_OPS_ZONE:Europe/Istanbul}
+  waha:
+    # Nothing is received or sent until this is on; when it is on, every
+    # value below is required and startup fails without it.
+    enabled: ${SITE_OPS_WAHA_ENABLED:false}
+    base-url: ${SITE_OPS_WAHA_BASE_URL:}
+    api-key: ${SITE_OPS_WAHA_API_KEY:}
+    session: ${SITE_OPS_WAHA_SESSION:default}
+    hmac-key: ${SITE_OPS_WAHA_HMAC_KEY:}
+    org-id: ${SITE_OPS_ORG_ID:}
+    send-gap: ${SITE_OPS_WAHA_SEND_GAP:1500ms}
 
 server:
   port: ${SERVER_PORT:8102}

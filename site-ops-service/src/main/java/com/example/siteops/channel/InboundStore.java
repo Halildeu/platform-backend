@@ -1,0 +1,134 @@
+package com.example.siteops.channel;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.UUID;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class InboundStore {
+
+    static final String CHANNEL = "WHATSAPP";
+    /** After this many failed tries a message is set aside for a person to look at. */
+    static final int MAX_ATTEMPTS = 8;
+    private static final int MAX_BODY_CHARS = 8000;
+
+    private final JdbcClient jdbc;
+    private final Clock clock;
+
+    public InboundStore(JdbcClient jdbc, Clock clock) {
+        this.jdbc = jdbc;
+        this.clock = clock;
+    }
+
+    /**
+     * Stores a message unless one with the same provider id is already there.
+     *
+     * @return true when this call stored it
+     */
+    public boolean insertIfNew(
+            String providerMessageId, String chatId, String body,
+            String mediaUrl, String mediaMime, String replyToProviderId, Instant sentAt) {
+        OffsetDateTime now = OffsetDateTime.now(clock);
+        String stored = body != null && body.length() > MAX_BODY_CHARS ? body.substring(0, MAX_BODY_CHARS) : body;
+        int rows = jdbc.sql("""
+                INSERT INTO inbound_message (id, channel, provider_message_id, chat_id, body, media_url,
+                                             media_mime, reply_to_provider_id, sent_at, received_at,
+                                             status, attempts, next_attempt_at)
+                VALUES (:id, :channel, :providerMessageId, :chatId, :body, :mediaUrl,
+                        :mediaMime, :replyTo, :sentAt, :now, 'NEW', 0, :now)
+                ON CONFLICT DO NOTHING
+                """)
+                .param("id", UUID.randomUUID())
+                .param("channel", CHANNEL)
+                .param("providerMessageId", providerMessageId)
+                .param("chatId", chatId)
+                .param("body", stored)
+                .param("mediaUrl", mediaUrl)
+                .param("mediaMime", mediaMime)
+                .param("replyTo", replyToProviderId)
+                .param("sentAt", OffsetDateTime.ofInstant(sentAt, ZoneOffset.UTC))
+                .param("now", now)
+                .update();
+        return rows == 1;
+    }
+
+    /** Messages ready to be handled, oldest first. */
+    public List<InboundMessage> findDue(int limit) {
+        return jdbc.sql("""
+                SELECT id, provider_message_id, chat_id, body, media_url, media_mime,
+                       reply_to_provider_id, attempts
+                  FROM inbound_message
+                 WHERE status = 'NEW' AND next_attempt_at <= :now
+                 ORDER BY received_at, id
+                 LIMIT :limit
+                """)
+                .param("now", OffsetDateTime.now(clock))
+                .param("limit", limit)
+                .query((rs, row) -> new InboundMessage(
+                        rs.getObject("id", UUID.class),
+                        rs.getString("provider_message_id"),
+                        rs.getString("chat_id"),
+                        rs.getString("body"),
+                        rs.getString("media_url"),
+                        rs.getString("media_mime"),
+                        rs.getString("reply_to_provider_id"),
+                        rs.getInt("attempts")))
+                .list();
+    }
+
+    /** @return false when the message was no longer waiting (already handled elsewhere) */
+    public boolean markHandled(UUID id, UUID orgId, UUID personId) {
+        return jdbc.sql("""
+                UPDATE inbound_message
+                   SET status = 'HANDLED', org_id = :orgId, person_id = :personId,
+                       handled_at = :now, last_error = NULL
+                 WHERE id = :id AND status = 'NEW'
+                """)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .param("now", OffsetDateTime.now(clock))
+                .param("id", id)
+                .update() == 1;
+    }
+
+    public void markUnknownSender(UUID id) {
+        jdbc.sql("""
+                UPDATE inbound_message SET status = 'UNKNOWN_SENDER', handled_at = :now
+                 WHERE id = :id AND status = 'NEW'
+                """)
+                .param("now", OffsetDateTime.now(clock))
+                .param("id", id)
+                .update();
+    }
+
+    /** Records a failed try and schedules the next one, doubling the wait each time. */
+    public void recordFailure(InboundMessage message, String error) {
+        int attempts = message.attempts() + 1;
+        boolean giveUp = attempts >= MAX_ATTEMPTS;
+        Duration wait = Duration.ofSeconds(10L << Math.min(attempts - 1, 10));
+        jdbc.sql("""
+                UPDATE inbound_message
+                   SET attempts = :attempts, status = :status, next_attempt_at = :next, last_error = :error
+                 WHERE id = :id AND status = 'NEW'
+                """)
+                .param("attempts", attempts)
+                .param("status", giveUp ? "FAILED" : "NEW")
+                .param("next", OffsetDateTime.now(clock).plus(wait))
+                .param("error", truncate(error))
+                .param("id", message.id())
+                .update();
+    }
+
+    static String truncate(String text) {
+        if (text == null) {
+            return null;
+        }
+        return text.length() > 500 ? text.substring(0, 500) : text;
+    }
+}

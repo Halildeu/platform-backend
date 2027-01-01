@@ -1,18 +1,21 @@
 package com.example.siteops.config;
 
+import com.example.siteops.channel.WahaWebhookController;
 import jakarta.servlet.DispatcherType;
 import java.time.Clock;
 import org.springframework.boot.actuate.autoconfigure.security.servlet.EndpointRequest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
 
 /**
- * Default-deny. The only reachable surface is the actuator trio the platform
- * scrapes; every other path is refused until an endpoint is added together with
- * its own authentication rule.
+ * Default-deny. Reachable: the actuator trio the platform scrapes, and the
+ * messaging gateway's webhook, which authenticates each call by its signature.
+ * Every other path is refused until an endpoint is added together with its own
+ * authentication rule.
  */
 @Configuration
 public class SecurityConfig {
@@ -27,6 +30,9 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers(EndpointRequest.to("health", "info", "prometheus")).permitAll()
+                        // Not anonymous: the controller refuses every call that is not
+                        // signed with the gateway's shared key.
+                        .requestMatchers(HttpMethod.POST, WahaWebhookController.PATH).permitAll()
                         .anyRequest().denyAll());
         return http.build();
     }
