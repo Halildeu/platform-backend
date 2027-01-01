@@ -27,6 +27,36 @@ class PersonDirectoryPhoneTest {
         assertThat(PersonDirectory.normalizePhone(typed)).isEqualTo(expected);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "\u00A0+501 6223344",      // no-break space in front hides the plus
+            "(\u2003+501) 6223344",    // em space after the bracket
+            "\uFF0B501 6223344",       // full-width plus
+            "+501\u00A06223344",       // no-break space inside
+            "501+6223344",             // plus in the middle
+            "++501 6223344",
+            "+0 532 123 45 67",        // no country code starts with zero
+            "000 532 123 45 67",
+            "00",
+            "tel:+905321234567",
+    })
+    void anythingThatCouldHideHowTheNumberWasWrittenIsRefused(String raw) {
+        assertThatThrownBy(() -> PersonDirectory.normalizePhone(raw))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "+90 532 123 45 67,   905321234567",
+            "0090 532 123 45 67,  905321234567",
+            "90 532 123 45 67,    905321234567",
+            "0 (532) 123-45-67,   905321234567",
+            "0532.123.45.67,      905321234567",
+    })
+    void theSameTurkishNumberIsTheSameHoweverItIsWritten(String raw, String expected) {
+        assertThat(PersonDirectory.normalizePhone(raw)).isEqualTo(expected);
+    }
+
     @org.junit.jupiter.api.Test
     void aNumberWrittenAsInternationalIsNeverCompletedAsALocalOne() {
         // Same ten digits, two different people: one in country 501, one a

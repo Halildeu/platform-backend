@@ -146,14 +146,26 @@ public class PersonDirectory {
      * the national way ("0532 123 45 67", "532 123 45 67") is completed with
      * Turkey's country code. Mixing the two would turn one person's number
      * into somebody else's.
+     *
+     * <p>For the same reason nothing unexpected is quietly dropped. Only
+     * digits, plain spaces and {@code + ( ) - . /} are accepted, and "+" only
+     * in front. A no-break space or a full-width plus pasted from a document
+     * is refused rather than ignored: ignoring it would hide the "+" and the
+     * number would be completed as a local one.
      */
     public static String normalizePhone(String raw) {
         if (raw == null) {
             throw new IllegalArgumentException("phone is required");
         }
-        String trimmed = raw.strip().replaceFirst("^[\\s(]+", "");
-        String digits = trimmed.replaceAll("[^0-9]", "");
-        boolean international = trimmed.startsWith("+");
+        if (!raw.matches("[0-9 +()./-]*")) {
+            throw new IllegalArgumentException("phone contains characters that are not accepted");
+        }
+        String compact = raw.replaceAll("[ ()./-]", "");
+        boolean international = compact.startsWith("+");
+        String digits = international ? compact.substring(1) : compact;
+        if (digits.indexOf('+') >= 0) {
+            throw new IllegalArgumentException("phone has a plus sign in the wrong place");
+        }
         if (!international && digits.startsWith("00")) {
             digits = digits.substring(2);
             international = true;
@@ -167,7 +179,8 @@ public class PersonDirectory {
                 digits = "90" + digits;
             }
         }
-        if (digits.length() < 10 || digits.length() > 15) {
+        // A country code never starts with zero, so neither does the result.
+        if (!digits.matches("[1-9][0-9]{9,14}")) {
             throw new IllegalArgumentException("phone does not look like a full number");
         }
         return digits;
