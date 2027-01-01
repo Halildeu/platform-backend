@@ -21,9 +21,9 @@ public sealed interface TaskCommand {
     record Reassign(UUID actorId, UUID newAssigneeId) implements TaskCommand {}
 
     /**
-     * Holder cannot do it and hands it to their superior. {@code managerId} is
-     * resolved by the caller from the directory; the rules only check it is a
-     * different person.
+     * Holder cannot do it and hands it on: to their superior, or to the person
+     * they ask for support. {@code managerId} is that receiver, resolved by the
+     * caller from the directory; the rules only check it is a different person.
      */
     record Escalate(UUID actorId, ReasonCode reason, UUID managerId) implements TaskCommand {}
 

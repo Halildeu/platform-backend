@@ -79,9 +79,10 @@ public class TaskService {
     }
 
     /**
-     * Hands a task up to the holder's nearest active superior. The superior
-     * comes from this organisation's directory, so the person cannot pick who
-     * receives it and the task cannot leave the organisation.
+     * Hands a task up to the holder's nearest active superior: what happens
+     * when the holder names nobody. The superior comes from this
+     * organisation's directory, so the task cannot leave the organisation.
+     * To hand it to a named person instead, see {@link #handTo}.
      */
     @Transactional
     public Task escalate(UUID orgId, UUID taskId, UUID actorId, ReasonCode reason) {
@@ -90,6 +91,22 @@ public class TaskService {
         }
         UUID superiorId = people.findActiveSuperior(orgId, actorId).map(Person::id).orElse(null);
         return write(orgId, taskId, new TaskCommand.Escalate(actorId, reason, superiorId), List.of(), List.of());
+    }
+
+    /**
+     * Hands a task to the person the holder asks for support from — a
+     * superior or anybody else. The one condition is that they are an active
+     * person in this organisation's directory, so the task still cannot leave
+     * the organisation. They then hold it the way a superior would: take it
+     * over, give more time, pass it on.
+     */
+    @Transactional
+    public Task handTo(UUID orgId, UUID taskId, UUID actorId, ReasonCode reason, UUID targetId) {
+        if (people.find(orgId, actorId).isEmpty()) {
+            throw new TaskRuleViolation(TaskRuleViolation.Code.NOT_ALLOWED, "unknown person");
+        }
+        requireActivePerson(orgId, targetId, "person asked for support");
+        return write(orgId, taskId, new TaskCommand.Escalate(actorId, reason, targetId), List.of(), List.of());
     }
 
     /** Reports a task finished, storing the attached evidence with the report. */
