@@ -1,0 +1,140 @@
+package com.example.siteops.service;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Clock;
+import java.time.OffsetDateTime;
+import java.util.HashSet;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class PersonDirectory {
+
+    private final JdbcClient jdbc;
+    private final Clock clock;
+
+    public PersonDirectory(JdbcClient jdbc, Clock clock) {
+        this.jdbc = jdbc;
+        this.clock = clock;
+    }
+
+    public Person add(UUID orgId, String fullName, String phone, UUID managerId) {
+        String digits = normalizePhone(phone);
+        if (managerId != null && find(orgId, managerId).isEmpty()) {
+            // Also enforced by the schema; checked here for a clear refusal.
+            throw new IllegalArgumentException("superior is not in this organisation's directory");
+        }
+        UUID id = UUID.randomUUID();
+        jdbc.sql("""
+                INSERT INTO person (id, org_id, full_name, phone, manager_id, active, created_at)
+                VALUES (:id, :orgId, :fullName, :phone, :managerId, TRUE, :now)
+                """)
+                .param("id", id)
+                .param("orgId", orgId)
+                .param("fullName", fullName)
+                .param("phone", digits)
+                .param("managerId", managerId)
+                .param("now", OffsetDateTime.now(clock))
+                .update();
+        return new Person(id, orgId, fullName, digits, managerId, true);
+    }
+
+    public Optional<Person> find(UUID orgId, UUID personId) {
+        return jdbc.sql("""
+                SELECT id, org_id, full_name, phone, manager_id, active
+                  FROM person WHERE org_id = :orgId AND id = :id
+                """)
+                .param("orgId", orgId)
+                .param("id", personId)
+                .query(PersonDirectory::map)
+                .optional();
+    }
+
+    /** Marks a person as having left or returned. Their history stays. */
+    public void setActive(UUID orgId, UUID personId, boolean active) {
+        int rows = jdbc.sql("UPDATE person SET active = :active WHERE org_id = :orgId AND id = :id")
+                .param("active", active)
+                .param("orgId", orgId)
+                .param("id", personId)
+                .update();
+        if (rows != 1) {
+            throw new IllegalArgumentException("person is not in this organisation's directory");
+        }
+    }
+
+    /**
+     * The nearest superior who is still active, looking up the chain past
+     * people who have left. Empty when there is nobody above.
+     *
+     * <p>The chain is data and can be edited into a loop (A reports to B,
+     * B to A). Nobody inside a loop is above anybody, so the walk stops the
+     * moment it meets a person it has already seen, the starting person
+     * included, and reports nobody rather than handing back one of them.
+     */
+    public Optional<Person> findActiveSuperior(UUID orgId, UUID personId) {
+        Set<UUID> seen = new HashSet<>();
+        seen.add(personId);
+        Optional<Person> current = find(orgId, personId);
+        while (current.isPresent()) {
+            UUID managerId = current.get().managerId();
+            if (managerId == null || !seen.add(managerId)) {
+                return Optional.empty();
+            }
+            current = find(orgId, managerId);
+            if (current.isPresent() && current.get().active()) {
+                return current;
+            }
+        }
+        return Optional.empty();
+    }
+
+    public Optional<Person> findByPhone(UUID orgId, String phone) {
+        return jdbc.sql("""
+                SELECT id, org_id, full_name, phone, manager_id, active
+                  FROM person WHERE org_id = :orgId AND phone = :phone
+                """)
+                .param("orgId", orgId)
+                .param("phone", normalizePhone(phone))
+                .query(PersonDirectory::map)
+                .optional();
+    }
+
+    private static Person map(ResultSet rs, int row) throws SQLException {
+        return new Person(
+                rs.getObject("id", UUID.class),
+                rs.getObject("org_id", UUID.class),
+                rs.getString("full_name"),
+                rs.getString("phone"),
+                rs.getObject("manager_id", UUID.class),
+                rs.getBoolean("active"));
+    }
+
+    /**
+     * Digits only, country code first. Accepts what people actually type
+     * ("+90 532 123 45 67", "0532 123 45 67") and refuses anything that does
+     * not come out as a plausible international number.
+     */
+    public static String normalizePhone(String raw) {
+        if (raw == null) {
+            throw new IllegalArgumentException("phone is required");
+        }
+        String digits = raw.replaceAll("[^0-9]", "");
+        if (digits.startsWith("00")) {
+            digits = digits.substring(2);
+        } else if (digits.length() == 11 && digits.startsWith("0")) {
+            // Turkish national format: 0 + 10 digits.
+            digits = "90" + digits.substring(1);
+        } else if (digits.length() == 10 && digits.startsWith("5")) {
+            // Turkish mobile typed without the leading zero.
+            digits = "90" + digits;
+        }
+        if (digits.length() < 10 || digits.length() > 15) {
+            throw new IllegalArgumentException("phone does not look like a full number");
+        }
+        return digits;
+    }
+}

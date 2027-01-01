@@ -28,6 +28,7 @@
         <module>meeting-service</module>
         <module>report-service</module>
         <module>budget-service</module>
+        <module>site-ops-service</module>
         <module>notification-orchestrator</module>
         <module>audio-gateway-service</module>
         <module>transcript-service</module>
