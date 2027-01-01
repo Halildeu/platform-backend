@@ -28,13 +28,24 @@ public class OutboundStore {
      */
     public void enqueue(UUID orgId, UUID personId, String chatId, String body,
             String replyToProviderId, String dedupeKey, UUID taskId) {
+        enqueue(orgId, personId, chatId, body, replyToProviderId, dedupeKey, taskId, null);
+    }
+
+    /**
+     * As above, with a received picture to show: the text becomes the line
+     * under it. Only where the picture is, is stored.
+     */
+    public void enqueue(UUID orgId, UUID personId, String chatId, String body,
+            String replyToProviderId, String dedupeKey, UUID taskId, PictureRef picture) {
         OffsetDateTime now = OffsetDateTime.now(clock);
         jdbc.sql("""
                 INSERT INTO outbound_message (id, org_id, person_id, channel, chat_id, body,
-                                              reply_to_provider_id, dedupe_key, task_id, status,
+                                              reply_to_provider_id, dedupe_key, task_id,
+                                              relay_chat_id, relay_provider_message_id, status,
                                               attempts, next_attempt_at, created_at)
                 VALUES (:id, :orgId, :personId, :channel, :chatId, :body,
-                        :replyTo, :dedupeKey, :taskId, 'PENDING', 0, :now, :now)
+                        :replyTo, :dedupeKey, :taskId,
+                        :relayChatId, :relayMessageId, 'PENDING', 0, :now, :now)
                 ON CONFLICT DO NOTHING
                 """)
                 .param("id", UUID.randomUUID())
@@ -46,6 +57,8 @@ public class OutboundStore {
                 .param("replyTo", replyToProviderId)
                 .param("dedupeKey", dedupeKey)
                 .param("taskId", taskId)
+                .param("relayChatId", picture == null ? null : picture.chatId())
+                .param("relayMessageId", picture == null ? null : picture.providerMessageId())
                 .param("now", now)
                 .update();
     }
@@ -86,7 +99,8 @@ public class OutboundStore {
 
     public List<OutboundMessage> findDue(int limit) {
         return jdbc.sql("""
-                SELECT id, chat_id, body, reply_to_provider_id, attempts
+                SELECT id, chat_id, body, reply_to_provider_id, attempts,
+                       relay_chat_id, relay_provider_message_id
                   FROM outbound_message
                  WHERE status = 'PENDING' AND next_attempt_at <= :now
                  ORDER BY created_at, id
@@ -99,7 +113,9 @@ public class OutboundStore {
                         rs.getString("chat_id"),
                         rs.getString("body"),
                         rs.getString("reply_to_provider_id"),
-                        rs.getInt("attempts")))
+                        rs.getInt("attempts"),
+                        rs.getString("relay_chat_id") == null ? null : new PictureRef(
+                                rs.getString("relay_chat_id"), rs.getString("relay_provider_message_id"))))
                 .list();
     }
 

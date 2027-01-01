@@ -121,6 +121,117 @@ class WahaGatewayTest {
         waha.verify();
     }
 
+    // ---------- pictures ----------
+
+    private static final byte[] JPEG = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 1, 2, 3};
+    private static final String MESSAGE = "http://waha.test/api/saha/chats/111%40lid/messages/false_111%40lid_ABC"
+            + "?downloadMedia=true";
+
+    private void messageWithMedia(String url, String mimeType) {
+        waha.expect(requestTo(MESSAGE))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("{\"id\":\"false_111@lid_ABC\",\"hasMedia\":true,\"media\":{\"url\":"
+                        + (url == null ? "null" : "\"" + url + "\"") + ",\"mimetype\":\"" + mimeType + "\"}}",
+                        MediaType.APPLICATION_JSON));
+    }
+
+    private static PictureRef picture() {
+        return new PictureRef("111@lid", "false_111@lid_ABC");
+    }
+
+    @Test
+    void aPictureIsAskedForByItsMessageAndReadFromTheGatewaysOwnFileStore() {
+        // Whatever host the link names, the bytes are asked from the gateway configured here.
+        messageWithMedia("http://somewhere.else:3000/api/files/saha/ABC.jpeg", "image/jpeg");
+        waha.expect(requestTo("http://waha.test/api/files/saha/ABC.jpeg"))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header("X-Api-Key", "synthetic-api-key"))
+                .andRespond(withSuccess(JPEG, MediaType.IMAGE_JPEG));
+
+        assertThat(gateway.fetchPicture(picture())).hasValueSatisfying(received -> {
+            assertThat(received.bytes()).isEqualTo(JPEG);
+            assertThat(received.mimeType()).isEqualTo("image/jpeg");
+        });
+        waha.verify();
+    }
+
+    @Test
+    void aLinkThatLeadsOutOfTheFileStoreIsRefusedWithoutBeingFollowed() {
+        messageWithMedia("http://waha.test/api/sessions/saha", "image/jpeg");
+
+        assertThatThrownBy(() -> gateway.fetchPicture(picture())).isInstanceOf(IllegalStateException.class);
+        waha.verify();
+    }
+
+    @Test
+    void aMessageTheGatewayDidNotDownloadHasNoPictureToGive() {
+        messageWithMedia(null, "image/jpeg");
+
+        assertThat(gateway.fetchPicture(picture())).isEmpty();
+        waha.verify();
+    }
+
+    @Test
+    void anythingThatIsNotAPhotoIsNotFetchedAtAll() {
+        messageWithMedia("http://waha.test/api/files/saha/ABC.pdf", "application/pdf");
+
+        assertThat(gateway.fetchPicture(picture())).isEmpty();
+        waha.verify();
+    }
+
+    @Test
+    void aFileThatDoesNotStartLikeThePhotoItClaimsToBeIsNotPassedOn() {
+        messageWithMedia("http://waha.test/api/files/saha/ABC.jpeg", "image/jpeg");
+        waha.expect(requestTo("http://waha.test/api/files/saha/ABC.jpeg"))
+                .andRespond(withSuccess("<html>".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        MediaType.IMAGE_JPEG));
+
+        assertThat(gateway.fetchPicture(picture())).isEmpty();
+    }
+
+    @Test
+    void aFileBeyondTheSizeOfAPhotoIsNotPassedOn() {
+        byte[] huge = new byte[WahaGateway.MAX_PICTURE_BYTES + 1];
+        System.arraycopy(JPEG, 0, huge, 0, JPEG.length);
+        messageWithMedia("http://waha.test/api/files/saha/ABC.jpeg", "image/jpeg");
+        waha.expect(requestTo("http://waha.test/api/files/saha/ABC.jpeg"))
+                .andRespond(withSuccess(huge, MediaType.IMAGE_JPEG));
+
+        assertThat(gateway.fetchPicture(picture())).isEmpty();
+    }
+
+    @Test
+    void aMessageTheGatewayNoLongerHasGivesNoPictureButAnOutageIsAnError() {
+        waha.expect(requestTo(MESSAGE)).andRespond(withResourceNotFound());
+        assertThat(gateway.fetchPicture(picture())).isEmpty();
+
+        waha.reset();
+        waha.expect(requestTo(MESSAGE)).andRespond(withServerError());
+        assertThatThrownBy(() -> gateway.fetchPicture(picture())).isInstanceOf(HttpServerErrorException.class);
+
+        waha.reset();
+        messageWithMedia("http://waha.test/api/files/saha/ABC.jpeg", "image/jpeg");
+        waha.expect(requestTo("http://waha.test/api/files/saha/ABC.jpeg")).andRespond(withServerError());
+        assertThatThrownBy(() -> gateway.fetchPicture(picture())).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void aPictureIsSentWithItsLineOfTextUnderIt() {
+        waha.expect(requestTo("http://waha.test/api/sendImage"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("X-Api-Key", "synthetic-api-key"))
+                .andExpect(content().json("""
+                        {"session":"saha","chatId":"905321234567@c.us",
+                         "file":{"mimetype":"image/jpeg","filename":"foto.jpg","data":"/9j/4AECAw=="},
+                         "caption":"*#12* fotoğraf 1/1"}
+                        """, true))
+                .andRespond(withSuccess("{\"id\":\"true_905321234567@c.us_OUT9\"}", MediaType.APPLICATION_JSON));
+
+        assertThat(gateway.sendPicture("905321234567@c.us", new ReceivedPicture(JPEG, "image/jpeg"),
+                "*#12* fotoğraf 1/1")).contains("true_905321234567@c.us_OUT9");
+        waha.verify();
+    }
+
     @Test
     void aProviderOutageDuringLookupIsAnErrorNotAStranger() {
         waha.expect(requestTo("http://waha.test/api/saha/lids/444%40lid")).andRespond(withServerError());

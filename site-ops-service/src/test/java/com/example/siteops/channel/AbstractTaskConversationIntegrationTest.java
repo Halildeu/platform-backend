@@ -189,6 +189,21 @@ abstract class AbstractTaskConversationIntegrationTest {
     }
 
     @Test
+    void whileShowingPicturesIsOffNoPictureIsEverAskedFromTheGateway() throws Exception {
+        Task task = accepted("Perde betonu");
+        photo(engineer, "yaptım " + task.refNo());
+        photo(engineer, null);
+        say(director, "foto " + task.refNo());
+
+        assertThat(lastTo(director)).isEqualTo("*#" + task.refNo()
+                + "* için 2 fotoğraf kayıtlı. Fotoğraf gösterme henüz açık değil.");
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM outbound_message WHERE relay_chat_id IS NOT NULL")
+                .query(Long.class).single()).isZero();
+        sender.runOnce();
+        org.mockito.Mockito.verify(gateway, org.mockito.Mockito.never()).fetchPicture(any());
+    }
+
+    @Test
     void theRestOfAnAlbumJoinsTheReportQuietly() throws Exception {
         Task task = accepted("Perde betonu");
         photo(engineer, "yaptım " + task.refNo());
