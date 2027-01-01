@@ -13,6 +13,8 @@ public class TaskRuleViolation extends RuntimeException {
         NOT_ALLOWED,
         DUE_DATE_REQUIRED,
         DUE_DATE_IN_PAST,
+        /** More time was granted, but the new date is not after the current one. */
+        DUE_DATE_NOT_LATER,
         EVIDENCE_REQUIRED,
         REASON_REQUIRED,
         REASON_NOT_APPLICABLE,

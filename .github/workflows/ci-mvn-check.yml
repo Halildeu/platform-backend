@@ -263,6 +263,8 @@ jobs:
     timeout-minutes: 15
     # full-reactor-build runs with -DskipTests, so without this lane the
     # lifecycle rules (who may accept, hand up, review, close) never execute in CI.
+    # The storage contract runs twice: on H2 and, through Testcontainers, on a
+    # real PostgreSQL with the production schema settings.
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -274,6 +276,22 @@ jobs:
           cache: 'maven'
       - name: Run site-ops-service tests
         run: ./mvnw -pl site-ops-service -am test
+      - name: Prove the storage contract ran on PostgreSQL
+        # A skipped suite is green in Surefire. Read the report instead of
+        # trusting the exit code: the PostgreSQL run must have executed tests
+        # and skipped none.
+        run: |
+          set -euo pipefail
+          report=$(ls site-ops-service/target/surefire-reports/TEST-com.example.siteops.service.TaskServicePostgresIntegrationTest*.xml)
+          python3 - "$report" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          suite = ET.parse(sys.argv[1]).getroot()
+          tests, skipped = int(suite.get("tests")), int(suite.get("skipped"))
+          failed = int(suite.get("failures")) + int(suite.get("errors"))
+          print(f"PostgreSQL storage contract: tests={tests} skipped={skipped} failed={failed}")
+          if tests == 0 or skipped != 0 or failed != 0:
+              sys.exit("storage contract did not fully run on PostgreSQL")
+          PY
 
   transcript-service-test:
     name: transcript-service unit + Testcontainers PG test (Faz 24 #411 KVKK m.12 audit)

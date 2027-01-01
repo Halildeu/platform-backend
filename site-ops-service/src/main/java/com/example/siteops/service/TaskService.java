@@ -79,16 +79,17 @@ public class TaskService {
     }
 
     /**
-     * Hands a task up to the holder's superior. The superior comes from the
-     * directory, so the person cannot pick who receives it.
+     * Hands a task up to the holder's nearest active superior. The superior
+     * comes from this organisation's directory, so the person cannot pick who
+     * receives it and the task cannot leave the organisation.
      */
     @Transactional
     public Task escalate(UUID orgId, UUID taskId, UUID actorId, ReasonCode reason) {
-        Person actor = people.find(orgId, actorId)
-                .orElseThrow(() -> new TaskRuleViolation(
-                        TaskRuleViolation.Code.NOT_ALLOWED, "unknown person"));
-        return write(orgId, taskId,
-                new TaskCommand.Escalate(actorId, reason, actor.managerId()), List.of());
+        if (people.find(orgId, actorId).isEmpty()) {
+            throw new TaskRuleViolation(TaskRuleViolation.Code.NOT_ALLOWED, "unknown person");
+        }
+        UUID superiorId = people.findActiveSuperior(orgId, actorId).map(Person::id).orElse(null);
+        return write(orgId, taskId, new TaskCommand.Escalate(actorId, reason, superiorId), List.of());
     }
 
     /** Reports a task finished, storing the attached evidence with the report. */

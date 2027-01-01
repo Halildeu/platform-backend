@@ -12,6 +12,8 @@ import org.springframework.stereotype.Repository;
 @Repository
 public class PersonDirectory {
 
+    private static final int MAX_CHAIN_DEPTH = 32;
+
     private final JdbcClient jdbc;
     private final Clock clock;
 
@@ -22,6 +24,10 @@ public class PersonDirectory {
 
     public Person add(UUID orgId, String fullName, String phone, UUID managerId) {
         String digits = normalizePhone(phone);
+        if (managerId != null && find(orgId, managerId).isEmpty()) {
+            // Also enforced by the schema; checked here for a clear refusal.
+            throw new IllegalArgumentException("superior is not in this organisation's directory");
+        }
         UUID id = UUID.randomUUID();
         jdbc.sql("""
                 INSERT INTO person (id, org_id, full_name, phone, manager_id, active, created_at)
@@ -46,6 +52,38 @@ public class PersonDirectory {
                 .param("id", personId)
                 .query(PersonDirectory::map)
                 .optional();
+    }
+
+    /** Marks a person as having left or returned. Their history stays. */
+    public void setActive(UUID orgId, UUID personId, boolean active) {
+        int rows = jdbc.sql("UPDATE person SET active = :active WHERE org_id = :orgId AND id = :id")
+                .param("active", active)
+                .param("orgId", orgId)
+                .param("id", personId)
+                .update();
+        if (rows != 1) {
+            throw new IllegalArgumentException("person is not in this organisation's directory");
+        }
+    }
+
+    /**
+     * The nearest superior who is still active, looking up the chain past
+     * people who have left. Empty when there is nobody above.
+     */
+    public Optional<Person> findActiveSuperior(UUID orgId, UUID personId) {
+        Optional<Person> current = find(orgId, personId);
+        // The bound only matters if the chain was edited into a loop by hand.
+        for (int hop = 0; hop < MAX_CHAIN_DEPTH && current.isPresent(); hop++) {
+            UUID managerId = current.get().managerId();
+            if (managerId == null) {
+                return Optional.empty();
+            }
+            current = find(orgId, managerId);
+            if (current.isPresent() && current.get().active()) {
+                return current;
+            }
+        }
+        return Optional.empty();
     }
 
     public Optional<Person> findByPhone(UUID orgId, String phone) {

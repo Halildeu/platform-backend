@@ -290,6 +290,27 @@ class TaskStateMachineTest {
         }
 
         @Test
+        void moreTimeMustBeLaterThanTheCurrentDate() {
+            Task escalated = task(TaskStatus.ESCALATED, manager, null, holder, FRIDAY);
+
+            refused(escalated, new TaskCommand.ExtendDue(manager, FRIDAY), Code.DUE_DATE_NOT_LATER);
+            refused(escalated, new TaskCommand.ExtendDue(manager, FRIDAY.minusDays(2)), Code.DUE_DATE_NOT_LATER);
+            assertThat(rules.apply(escalated, new TaskCommand.ExtendDue(manager, FRIDAY.plusDays(1)), TODAY)
+                    .task().dueDate()).isEqualTo(FRIDAY.plusDays(1));
+        }
+
+        @Test
+        void aTaskHandedUpBeforeAnyDateWasGivenCanBeReturnedWithOne() {
+            Task escalated = task(TaskStatus.ESCALATED, manager, null, holder, null);
+
+            TaskTransition t = rules.apply(escalated, new TaskCommand.ExtendDue(manager, TODAY), TODAY);
+
+            assertThat(t.task().status()).isEqualTo(TaskStatus.ACCEPTED);
+            assertThat(t.task().assigneeId()).isEqualTo(holder);
+            assertThat(t.task().dueDate()).isEqualTo(TODAY);
+        }
+
+        @Test
         void superiorGivesItToSomebodyElse() {
             Task escalated = task(TaskStatus.ESCALATED, manager, null, holder, FRIDAY);
 

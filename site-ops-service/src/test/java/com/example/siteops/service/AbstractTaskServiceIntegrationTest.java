@@ -10,18 +10,28 @@ import com.example.siteops.domain.TaskKind;
 import com.example.siteops.domain.TaskRuleViolation;
 import com.example.siteops.domain.TaskStatus;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.test.context.ActiveProfiles;
 
+/**
+ * The storage contract, written once and run against every engine the service
+ * meets: H2 for a fast local run, PostgreSQL for what production does. A
+ * behaviour that differs between the two fails one of the subclasses.
+ */
 @SpringBootTest
-@ActiveProfiles("test")
-class TaskServiceIntegrationTest {
+abstract class AbstractTaskServiceIntegrationTest {
 
     private static final EvidenceRef PHOTO = new EvidenceRef(
             "evidence/2027/01/kolon.jpg", "a".repeat(64), "image/jpeg", 184_320);
@@ -205,6 +215,101 @@ class TaskServiceIntegrationTest {
 
         assertThat(tasks.update(stale, current)).as("version 0 was already replaced").isFalse();
         assertThat(tasks.update(current, current)).isTrue();
+    }
+
+    @Test
+    void firstTasksOfANewOrganisationAssignedAtOnceAllGetTheirOwnNumber() throws Exception {
+        int callers = 8;
+        ExecutorService pool = Executors.newFixedThreadPool(callers);
+        CountDownLatch ready = new CountDownLatch(callers);
+        CountDownLatch go = new CountDownLatch(1);
+        try {
+            List<Future<Task>> results = new ArrayList<>();
+            for (int i = 0; i < callers; i++) {
+                String title = "Eşzamanlı iş " + i;
+                results.add(pool.submit(() -> {
+                    ready.countDown();
+                    go.await();
+                    return service.assign(org, TaskKind.TASK, title, null, director.id(), engineer.id(), null);
+                }));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            go.countDown();
+
+            List<Long> numbers = new ArrayList<>();
+            for (Future<Task> result : results) {
+                numbers.add(result.get(30, TimeUnit.SECONDS).refNo());
+            }
+            assertThat(numbers).as("nobody fails, nobody shares a number")
+                    .containsExactlyInAnyOrder(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM task WHERE org_id = :org")
+                .param("org", org).query(Long.class).single()).isEqualTo(8);
+    }
+
+    @Test
+    void aSuperiorFromAnotherOrganisationIsRefused() {
+        UUID otherOrg = UUID.randomUUID();
+        Person outsideManager = people.add(otherOrg, "Başka Şirket Müdürü", "+90 534 000 00 01", null);
+
+        assertThatThrownBy(() -> people.add(org, "Yeni Usta", "+90 532 000 00 09", outsideManager.id()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(people.findByPhone(org, "+90 532 000 00 09")).isEmpty();
+    }
+
+    @Test
+    void theDatabaseItselfRefusesReferencesAcrossOrganisations() {
+        UUID otherOrg = UUID.randomUUID();
+        Person outsider = people.add(otherOrg, "Başka Şirket Mühendisi", "+90 534 000 00 02", null);
+        Task task = service.assign(org, TaskKind.TASK, "Hafriyat", null, director.id(), engineer.id(), null);
+
+        // Going around the service on purpose: these are the writes a bug would make.
+        assertThatThrownBy(() -> jdbc.sql("UPDATE person SET manager_id = :m WHERE id = :id")
+                .param("m", outsider.id()).param("id", foreman.id()).update())
+                .as("superior from another organisation")
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.sql("UPDATE task SET assignee_id = :a WHERE id = :id")
+                .param("a", outsider.id()).param("id", task.id()).update())
+                .as("holder from another organisation")
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.sql("""
+                INSERT INTO task_event (id, org_id, task_id, event_type, actor_id, to_status, created_at)
+                VALUES (:id, :org, :task, 'ACCEPTED', :actor, 'ACCEPTED', CURRENT_TIMESTAMP)
+                """)
+                .param("id", UUID.randomUUID()).param("org", otherOrg)
+                .param("task", task.id()).param("actor", outsider.id()).update())
+                .as("history written under another organisation")
+                .isInstanceOf(DataIntegrityViolationException.class);
+
+        assertThat(tasks.find(org, task.id())).map(Task::assigneeId).contains(engineer.id());
+    }
+
+    @Test
+    void handingUpSkipsASuperiorWhoHasLeft() {
+        Task task = service.assign(org, TaskKind.TASK, "Sıva", null, director.id(), foreman.id(), null);
+        people.setActive(org, engineer.id(), false);
+
+        Task escalated = service.escalate(org, task.id(), foreman.id(), ReasonCode.NO_TIME);
+
+        assertThat(escalated.assigneeId()).as("next active person up the chain").isEqualTo(chief.id());
+    }
+
+    @Test
+    void grantingMoreTimeCannotShortenTheDate() {
+        Task task = service.assign(org, TaskKind.TASK, "Çatı izolasyonu", null,
+                director.id(), foreman.id(), null);
+        UUID id = task.id();
+        service.apply(org, id, new TaskCommand.Accept(foreman.id(), due));
+        service.escalate(org, id, foreman.id(), ReasonCode.NO_TIME);
+
+        assertThatThrownBy(() -> service.apply(org, id,
+                new TaskCommand.ExtendDue(engineer.id(), due.minusDays(1))))
+                .isInstanceOfSatisfying(TaskRuleViolation.class,
+                        v -> assertThat(v.code()).isEqualTo(TaskRuleViolation.Code.DUE_DATE_NOT_LATER));
+        assertThat(tasks.find(org, id)).map(Task::status).contains(TaskStatus.ESCALATED);
+        assertThat(tasks.find(org, id)).map(Task::dueDate).contains(due);
     }
 
     @Test

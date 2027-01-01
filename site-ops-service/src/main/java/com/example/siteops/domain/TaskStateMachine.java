@@ -117,6 +117,13 @@ public final class TaskStateMachine {
         requireStatus(task, TaskStatus.ESCALATED);
         requireHolder(task, c.actorId());
         requireDue(c.dueDate(), today);
+        // "More time" has to be more time: a task handed up with a date must
+        // come back with a later one. A task handed up before anyone gave a
+        // date has nothing to compare against.
+        if (task.dueDate() != null && !c.dueDate().isAfter(task.dueDate())) {
+            throw new TaskRuleViolation(Code.DUE_DATE_NOT_LATER,
+                    "date " + c.dueDate() + " is not after the current " + task.dueDate());
+        }
         UUID origin = task.escalatedFromId();
         if (origin == null) {
             // Unreachable through this class and refused by the schema; kept so a

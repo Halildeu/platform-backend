@@ -5,6 +5,10 @@
 --
 -- Every row carries org_id. Queries always filter on it; the service never
 -- reads a row by id alone.
+--
+-- References between rows are (org_id, id) pairs, not bare ids: the database
+-- itself refuses a task held by a person of another organisation, a superior
+-- from another organisation, or history attached to somebody else's task.
 
 CREATE TABLE person (
     id           UUID PRIMARY KEY,
@@ -13,18 +17,21 @@ CREATE TABLE person (
     -- E.164 without the leading '+', digits only (e.g. 905321234567).
     phone        VARCHAR(20)  NOT NULL,
     -- The person an unfinished task is handed up to. NULL at the top of the chain.
-    manager_id   UUID REFERENCES person (id),
+    manager_id   UUID,
     active       BOOLEAN      NOT NULL DEFAULT TRUE,
     created_at   TIMESTAMP WITH TIME ZONE NOT NULL,
     CONSTRAINT person_phone_digits CHECK (phone NOT LIKE '%+%' AND phone NOT LIKE '% %'),
     CONSTRAINT person_not_own_manager CHECK (manager_id IS NULL OR manager_id <> id),
-    CONSTRAINT person_org_phone_unique UNIQUE (org_id, phone)
+    CONSTRAINT person_org_phone_unique UNIQUE (org_id, phone),
+    CONSTRAINT person_org_id_unique UNIQUE (org_id, id),
+    CONSTRAINT person_manager_same_org FOREIGN KEY (org_id, manager_id) REFERENCES person (org_id, id)
 );
 
 CREATE INDEX person_org_manager_idx ON person (org_id, manager_id);
 
 -- Human-facing task numbers ("İş 127") are per organisation and gap-free enough
--- to read aloud. One counter row per organisation, advanced under a row lock.
+-- to read aloud. One counter row per organisation, created on first use and
+-- advanced by a single UPDATE, so concurrent assignments queue on the row.
 CREATE TABLE task_ref_counter (
     org_id   UUID PRIMARY KEY,
     last_no  BIGINT NOT NULL,
@@ -40,18 +47,25 @@ CREATE TABLE task (
     description          TEXT,
     status               VARCHAR(30)  NOT NULL,
     -- Who assigned the task; also the person who reviews the completion report.
-    assigner_id          UUID         NOT NULL REFERENCES person (id),
+    assigner_id          UUID         NOT NULL,
     -- Who currently holds the task.
-    assignee_id          UUID         NOT NULL REFERENCES person (id),
+    assignee_id          UUID         NOT NULL,
     -- Optional second sign-off after the reviewer is satisfied.
-    closure_approver_id  UUID REFERENCES person (id),
+    closure_approver_id  UUID,
     -- Set while a superior holds an escalated task: the person it came from.
-    escalated_from_id    UUID REFERENCES person (id),
+    escalated_from_id    UUID,
     due_date             DATE,
     version              BIGINT       NOT NULL,
     created_at           TIMESTAMP WITH TIME ZONE NOT NULL,
     updated_at           TIMESTAMP WITH TIME ZONE NOT NULL,
     CONSTRAINT task_org_ref_unique UNIQUE (org_id, ref_no),
+    CONSTRAINT task_org_id_unique UNIQUE (org_id, id),
+    CONSTRAINT task_assigner_same_org FOREIGN KEY (org_id, assigner_id) REFERENCES person (org_id, id),
+    CONSTRAINT task_assignee_same_org FOREIGN KEY (org_id, assignee_id) REFERENCES person (org_id, id),
+    CONSTRAINT task_closure_approver_same_org
+        FOREIGN KEY (org_id, closure_approver_id) REFERENCES person (org_id, id),
+    CONSTRAINT task_escalated_from_same_org
+        FOREIGN KEY (org_id, escalated_from_id) REFERENCES person (org_id, id),
     CONSTRAINT task_kind_known CHECK (kind IN ('TASK', 'NCR', 'OBSERVATION')),
     CONSTRAINT task_status_known CHECK (status IN (
         'ASSIGNED', 'ACCEPTED', 'REJECTED', 'ESCALATED', 'DONE_REPORTED',
@@ -69,18 +83,22 @@ CREATE INDEX task_org_status_due_idx ON task (org_id, status, due_date);
 CREATE TABLE task_event (
     id           UUID PRIMARY KEY,
     org_id       UUID        NOT NULL,
-    task_id      UUID        NOT NULL REFERENCES task (id),
+    task_id      UUID        NOT NULL,
     event_type   VARCHAR(30) NOT NULL,
-    actor_id     UUID        NOT NULL REFERENCES person (id),
+    actor_id     UUID        NOT NULL,
     from_status  VARCHAR(30),
     to_status    VARCHAR(30) NOT NULL,
     -- Catalogue code, never free text (see ReasonCode).
     reason_code  VARCHAR(40),
     -- Person the task moved to, when the event moves it.
-    target_id    UUID REFERENCES person (id),
+    target_id    UUID,
     due_date     DATE,
     note         VARCHAR(500),
-    created_at   TIMESTAMP WITH TIME ZONE NOT NULL
+    created_at   TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT task_event_org_task_id_unique UNIQUE (org_id, task_id, id),
+    CONSTRAINT task_event_task_same_org FOREIGN KEY (org_id, task_id) REFERENCES task (org_id, id),
+    CONSTRAINT task_event_actor_same_org FOREIGN KEY (org_id, actor_id) REFERENCES person (org_id, id),
+    CONSTRAINT task_event_target_same_org FOREIGN KEY (org_id, target_id) REFERENCES person (org_id, id)
 );
 
 CREATE INDEX task_event_task_idx ON task_event (task_id, created_at);
@@ -90,15 +108,18 @@ CREATE INDEX task_event_task_idx ON task_event (task_id, created_at);
 CREATE TABLE task_evidence (
     id           UUID PRIMARY KEY,
     org_id       UUID         NOT NULL,
-    task_id      UUID         NOT NULL REFERENCES task (id),
-    event_id     UUID         NOT NULL REFERENCES task_event (id),
+    task_id      UUID         NOT NULL,
+    event_id     UUID         NOT NULL,
     object_key   VARCHAR(500) NOT NULL,
     sha256       VARCHAR(64)  NOT NULL,
     mime_type    VARCHAR(100) NOT NULL,
     size_bytes   BIGINT       NOT NULL,
     created_at   TIMESTAMP WITH TIME ZONE NOT NULL,
     CONSTRAINT task_evidence_size_positive CHECK (size_bytes > 0),
-    CONSTRAINT task_evidence_sha_length CHECK (LENGTH(sha256) = 64)
+    CONSTRAINT task_evidence_sha_length CHECK (LENGTH(sha256) = 64),
+    -- The report an attachment belongs to must be a report of that same task.
+    CONSTRAINT task_evidence_event_same_task
+        FOREIGN KEY (org_id, task_id, event_id) REFERENCES task_event (org_id, task_id, id)
 );
 
 CREATE INDEX task_evidence_task_idx ON task_evidence (task_id);

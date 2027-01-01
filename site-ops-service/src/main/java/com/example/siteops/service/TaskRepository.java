@@ -32,24 +32,30 @@ public class TaskRepository {
         this.clock = clock;
     }
 
-    /** Next human-facing number for the organisation. Call inside a transaction. */
+    /**
+     * Next human-facing number for the organisation. Call inside a transaction.
+     *
+     * <p>The counter row is created if missing, then advanced by one UPDATE.
+     * Two first assignments for a new organisation cannot both insert: the
+     * second waits on the first one's row and then skips its own insert. From
+     * there every caller queues on the UPDATE's row lock, so numbers are never
+     * handed out twice. (A locking SELECT would not do this: it cannot lock a
+     * row that does not exist yet.)
+     */
     long nextRefNo(UUID orgId) {
-        Optional<Long> current = jdbc.sql("SELECT last_no FROM task_ref_counter WHERE org_id = :orgId FOR UPDATE")
-                .param("orgId", orgId)
-                .query(Long.class)
-                .optional();
-        if (current.isEmpty()) {
-            jdbc.sql("INSERT INTO task_ref_counter (org_id, last_no) VALUES (:orgId, 1)")
-                    .param("orgId", orgId)
-                    .update();
-            return 1L;
-        }
-        long next = current.get() + 1;
-        jdbc.sql("UPDATE task_ref_counter SET last_no = :next WHERE org_id = :orgId")
-                .param("next", next)
+        jdbc.sql("INSERT INTO task_ref_counter (org_id, last_no) VALUES (:orgId, 0) ON CONFLICT DO NOTHING")
                 .param("orgId", orgId)
                 .update();
-        return next;
+        int advanced = jdbc.sql("UPDATE task_ref_counter SET last_no = last_no + 1 WHERE org_id = :orgId")
+                .param("orgId", orgId)
+                .update();
+        if (advanced != 1) {
+            throw new IllegalStateException("task number counter missing for organisation");
+        }
+        return jdbc.sql("SELECT last_no FROM task_ref_counter WHERE org_id = :orgId")
+                .param("orgId", orgId)
+                .query(Long.class)
+                .single();
     }
 
     void insert(Task task, String description) {
