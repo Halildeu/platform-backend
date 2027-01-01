@@ -77,6 +77,18 @@ public class PersonDirectory {
         }
     }
 
+    /** The people who decide on requests and add to the directory, by name. */
+    public List<Person> listAdmins(UUID orgId) {
+        return jdbc.sql("""
+                SELECT id, org_id, full_name, phone, manager_id, active
+                  FROM person WHERE org_id = :orgId AND active = TRUE AND admin = TRUE
+                 ORDER BY full_name, id
+                """)
+                .param("orgId", orgId)
+                .query(PersonDirectory::map)
+                .list();
+    }
+
     /** Everybody in the organisation who has not left, by name. */
     public List<Person> listActive(UUID orgId) {
         return jdbc.sql("""

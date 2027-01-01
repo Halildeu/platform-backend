@@ -14,6 +14,9 @@ import com.example.siteops.domain.TaskRuleViolation;
 import com.example.siteops.domain.TaskStatus;
 import com.example.siteops.service.MessageEvidence;
 import com.example.siteops.service.Person;
+import java.time.OffsetDateTime;
+import com.example.siteops.service.SupportRequest;
+import com.example.siteops.service.RequestStore;
 import com.example.siteops.service.PersonDirectory;
 import com.example.siteops.service.TaskConflictException;
 import com.example.siteops.service.TaskNotFoundException;
@@ -71,6 +74,18 @@ public class TaskConversation implements ConversationHandler {
 
     static final String NOT_UNDERSTOOD = "Anlayamadım. Neler yapabileceğinizi görmek için *menü* yazın.";
     static final String NOTHING_DONE = "Tamam, bir işlem yapmadım.";
+    static final String REQUESTS_ADMIN_ONLY = "Talepleri yalnız yönetici görür ve atar.";
+    private static final String NEW_REQUEST_HINT = "Talebinizi yazın; yöneticiye iletirim. "
+            + "Örnek: *talep 2. kat asansörü çalışmıyor*\n"
+            + "Bu mesajı yanıtlayarak yalnız talebi de yazabilirsiniz.";
+    private static final int MAX_REQUEST = 1000;
+    /** A request offered back to its writer must fit, with its marker, in what a message remembers. */
+    private static final int MAX_OFFERED = 160;
+    private static final int MIN_OFFERED = 12;
+    /** How many undecided requests one number outside the directory may have at a time. */
+    private static final int MAX_OPEN_PER_STRANGER = 3;
+    /** Messages a stranger sends within this long are one request, not several. */
+    private static final Duration SAME_REQUEST = Duration.ofMinutes(30);
     static final String ADMIN_ONLY = "Listeye kişi eklemeyi yalnız yönetici yapabilir.";
     private static final String ADD_PERSON_HINT = "Şöyle yazın: *kişi ekle Ad Soyad, 0532 123 45 67*\n"
             + "Amiri varsa sona ekleyin: *, amir: Ad Soyad*";
@@ -97,6 +112,7 @@ public class TaskConversation implements ConversationHandler {
             Size devredilen iş için: *üstlen 12 cuma*, *aktar 12 Ad Soyad*, *süre 12 20.01*
             Verdiğiniz işi geri çekmek için: *iptal 12*
             *kişiler* — listede kayıtlı kişiler
+            *talep 2. kat asansörü çalışmıyor* — bir sorunu ya da isteği yöneticiye iletir
             Bir iş mesajını yanıtlayarak yazarsanız numara gerekmez.
             Komut yazmadan, mesaj yanıtlayarak kullanmak için: *menü*""";
 
@@ -109,12 +125,18 @@ public class TaskConversation implements ConversationHandler {
     private final TransactionTemplate nested;
     private final boolean showPictures;
     private final int picturesPerNotice;
+    private final RequestStore requests;
+    private final boolean acceptUnregistered;
 
     public TaskConversation(TaskRepository tasks, TaskService taskService, PersonDirectory people,
             InboundStore inbound, OutboundStore outbound, Clock clock,
             PlatformTransactionManager transactionManager,
             @Value("${site-ops.pictures.show-enabled:false}") boolean showPictures,
-            @Value("${site-ops.pictures.per-notice:4}") int picturesPerNotice) {
+            @Value("${site-ops.pictures.per-notice:4}") int picturesPerNotice,
+            RequestStore requests,
+            @Value("${site-ops.requests.accept-unregistered:false}") boolean acceptUnregistered) {
+        this.requests = requests;
+        this.acceptUnregistered = acceptUnregistered;
         this.showPictures = showPictures;
         this.picturesPerNotice = Math.max(1, picturesPerNotice);
         this.tasks = tasks;
@@ -143,14 +165,18 @@ public class TaskConversation implements ConversationHandler {
         }
         Parsed parsed = offered.map(prefix -> CommandParser.parseUnder(prefix, message.body())).orElse(typed);
         return switch (parsed.verb()) {
-            case LIST_MINE -> List.of(Outgoing.reply(summary(sender)));
+            case LIST_MINE -> List.of(Outgoing.reply(summary(sender) + waitingRequests(sender)));
             case HELP -> List.of(Outgoing.reply(HELP));
             case MENU -> menu(sender);
             case LIST_PEOPLE -> List.of(Outgoing.reply(directory(sender)));
             case ADD_PERSON -> guarded(null, () -> addPerson(sender, parsed.rest()));
+            case NEW_REQUEST -> guarded(null, () -> newRequest(sender, message, parsed.rest()));
+            case LIST_REQUESTS -> listRequests(sender);
+            case ASSIGN_REQUEST -> decided(() -> assignRequest(sender, parsed));
+            case DISMISS_REQUEST -> decided(() -> dismissRequest(sender, parsed));
             case NONE -> {
                 if (!message.hasMedia()) {
-                    yield List.of(Outgoing.reply(NOT_UNDERSTOOD));
+                    yield notUnderstood(message.body());
                 }
                 yield isVoice(message.mediaMime())
                         ? List.of(Outgoing.reply(VOICE_NOT_READ))
@@ -266,8 +292,15 @@ public class TaskConversation implements ConversationHandler {
         if (declined) {
             out.add(Outgoing.ask("*İptal et* — reddedilen işi geri çekmek için yanıtlayın.", "iptal"));
         }
+        out.add(Outgoing.ask("*Talep bildir* — bir sorunu ya da isteği yöneticiye iletmek için yanıtlayıp yazın.",
+                "talep"));
         out.add(Outgoing.ask("*Kişiler* — yanıtlayın, listede kayıtlı kişileri göstereyim.", "kişiler"));
         if (people.isAdmin(org, me)) {
+            long waiting = requests.countOpen(org);
+            if (waiting > 0) {
+                out.add(Outgoing.ask("*Talepler* (yönetici) — " + waiting + " talep bekliyor; yanıtlayın, göstereyim.",
+                        "talepler"));
+            }
             out.add(Outgoing.ask("*Kişi ekle* (yönetici) — yanıtlayıp yazın: *Ad Soyad, 0532 123 45 67*"
                     + "\nAmiri varsa sona ekleyin: *, amir: Ad Soyad*", "kişi ekle"));
         }
@@ -333,6 +366,271 @@ public class TaskConversation implements ConversationHandler {
         return say("*" + added.fullName() + "* listeye eklendi."
                 + (manager == null ? " Amiri tanımlanmadı." : " Amiri: " + manager.fullName() + ".")
                 + "\nKendisine şimdi mesaj gitmez; bu hatta yazdığında ya da kendisine iş verildiğinde tanınır.");
+    }
+
+    // ---------- requests: the number as a help desk ----------
+
+    @Override
+    public boolean acceptsStrangers() {
+        return acceptUnregistered;
+    }
+
+    /**
+     * Words that are no command. When they read like something to pass on,
+     * the writer is offered exactly that and only has to say yes.
+     */
+    private List<Outgoing> notUnderstood(String body) {
+        String words = body == null ? "" : body.replaceAll("[{}]", " ").replaceAll("\\s+", " ").strip();
+        if (words.length() < MIN_OFFERED || words.length() > MAX_OFFERED) {
+            return say(NOT_UNDERSTOOD);
+        }
+        return ask(NOT_UNDERSTOOD + "\nBunu *talep* olarak yöneticiye iletmemi isterseniz bu mesajı yanıtlayıp "
+                + "*evet* yazın.", "talep " + words + " " + CommandParser.YES_ONLY);
+    }
+
+    private List<Outgoing> newRequest(Person sender, InboundMessage message, String rest) {
+        String words = rest == null ? "" : rest.replaceAll("[ \\t]+", " ").strip();
+        if (words.length() < 3) {
+            return ask(NEW_REQUEST_HINT, "talep");
+        }
+        if (words.length() > MAX_REQUEST) {
+            return ask("Talep en fazla " + MAX_REQUEST + " karakter olabilir; kısaltıp tekrar yazın.", "talep");
+        }
+        SupportRequest request = requests.open(sender.orgId(), sender.id(), message.chatId(), sender.fullName(), words);
+        List<Outgoing> out = new ArrayList<>();
+        boolean decides = people.isAdmin(sender.orgId(), sender.id());
+        out.add(decides
+                ? Outgoing.ask("Talep *T" + request.refNo() + "* kaydedildi.\n" + assignHint(request.refNo()),
+                        "talep ata " + request.refNo())
+                : Outgoing.reply("Talebiniz *T" + request.refNo() + "* kaydedildi ve yöneticiye iletildi. "
+                        + "Birine verildiğinde haber veririm."));
+        announce(out, request, sender);
+        return out;
+    }
+
+    @Override
+    public List<Outgoing> handleStranger(UUID orgId, InboundMessage message, Optional<String> phone) {
+        if (!acceptUnregistered) {
+            return List.of();
+        }
+        String words = message.body() == null ? "" : message.body().replaceAll("[ \\t]+", " ").strip();
+        if (words.length() < 3) {
+            // Nothing to pass on: a greeting, a sticker, a voice note, a file.
+            return List.of();
+        }
+        if (words.length() > MAX_REQUEST) {
+            words = words.substring(0, MAX_REQUEST) + "…";
+        }
+        // Several messages in a row are one request; the admins are told once.
+        Optional<SupportRequest> recent = requests.findOpenFromSince(orgId, message.chatId(),
+                OffsetDateTime.now(clock).minus(SAME_REQUEST));
+        if (recent.isPresent()) {
+            String joined = recent.get().body() + "\n" + words;
+            requests.rewrite(orgId, recent.get().id(),
+                    joined.length() > 2 * MAX_REQUEST ? joined.substring(0, 2 * MAX_REQUEST) + "…" : joined);
+            return List.of();
+        }
+        if (requests.countOpenFrom(orgId, message.chatId()) >= MAX_OPEN_PER_STRANGER) {
+            return List.of();
+        }
+        String label = "Kayıtsız numara" + phone.filter(number -> number.matches("[0-9]{8,15}"))
+                .map(number -> " +" + number).orElse("");
+        SupportRequest request = requests.open(orgId, null, message.chatId(), label, words);
+        List<Outgoing> out = new ArrayList<>();
+        announce(out, request, null);
+        return out;
+    }
+
+    /** Two admins decided on the same request at once; the later one is undone. */
+    private static final class RequestTaken extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    private List<Outgoing> decided(java.util.function.Supplier<List<Outgoing>> command) {
+        try {
+            return guarded(null, command);
+        } catch (RequestTaken e) {
+            return say("Bu talep az önce başka bir yönetici tarafından ele alındı. Bekleyenler için: *talepler*");
+        }
+    }
+
+    /** Tells every admin but the writer that a request is waiting, with how to hand it on. */
+    private void announce(List<Outgoing> out, SupportRequest request, Person writer) {
+        for (Person admin : people.listAdmins(request.orgId())) {
+            if (writer != null && admin.id().equals(writer.id())) {
+                continue;
+            }
+            out.add(new Outgoing(admin, "Yeni talep *T" + request.refNo() + "* — " + request.requesterLabel()
+                    + "\n" + request.body() + "\n\n" + assignHint(request.refNo()), null, null, null,
+                    "talep ata " + request.refNo()));
+        }
+    }
+
+    private static String assignHint(long no) {
+        return "Birine vermek için bu mesajı yanıtlayın: *Ad Soyad, yarın* (ya da cuma, 3 gün, 15.01)"
+                + "\nİş gerektirmiyorsa: *talep kapat " + no + "*";
+    }
+
+    private String waitingRequests(Person person) {
+        if (!people.isAdmin(person.orgId(), person.id())) {
+            return "";
+        }
+        long waiting = requests.countOpen(person.orgId());
+        return waiting == 0 ? "" : "\n\nBekleyen talep: " + waiting + " — görmek için *talepler*";
+    }
+
+    private List<Outgoing> listRequests(Person sender) {
+        if (!people.isAdmin(sender.orgId(), sender.id())) {
+            return say(REQUESTS_ADMIN_ONLY);
+        }
+        List<SupportRequest> open = requests.findOpen(sender.orgId());
+        if (open.isEmpty()) {
+            return say("Bekleyen talep yok.");
+        }
+        return ask(requestList("Bekleyen talepler (" + open.size() + "):", open)
+                + "\n\nBirine vermek için bu mesajı yanıtlayın: *5 Ad Soyad, yarın*"
+                + "\nİş gerektirmiyorsa: *talep kapat 5*", "talep ata");
+    }
+
+    private static String requestList(String heading, List<SupportRequest> open) {
+        StringBuilder text = new StringBuilder(heading);
+        open.stream().limit(MAX_LINES).forEach(request -> {
+            String words = request.body().replaceAll("\\s+", " ").strip();
+            text.append("\n*T").append(request.refNo()).append("* — ").append(request.requesterLabel())
+                    .append(": ").append(words.length() > 80 ? words.substring(0, 80) + "…" : words);
+        });
+        if (open.size() > MAX_LINES) {
+            text.append("\n… ve ").append(open.size() - MAX_LINES).append(" talep daha");
+        }
+        return text.toString();
+    }
+
+    /** The open request a command is about: the one numbered, or the only one waiting. */
+    private SupportRequest openRequest(UUID org, Long refNo, List<Outgoing> problem, String word, String rest) {
+        if (refNo != null) {
+            Optional<SupportRequest> found = requests.findByRefNo(org, refNo)
+                    .filter(request -> request.status() == SupportRequest.Status.OPEN);
+            if (found.isEmpty()) {
+                problem.addAll(say("*T" + refNo + "* bulunamadı ya da artık beklemiyor. Bekleyenler için: *talepler*"));
+            }
+            return found.orElse(null);
+        }
+        List<SupportRequest> open = requests.findOpen(org);
+        if (open.size() == 1) {
+            return open.get(0);
+        }
+        if (open.isEmpty()) {
+            problem.addAll(say("Bekleyen talep yok."));
+            return null;
+        }
+        String kept = rest == null || rest.isBlank() || rest.contains("{}") ? word : word + " {} " + rest.strip();
+        problem.addAll(ask(requestList("Hangi talep? Bu mesajı yanıtlayıp numarasını yazın:", open),
+                kept.length() > MAX_PREFIX ? word : kept));
+        return null;
+    }
+
+    private List<Outgoing> assignRequest(Person sender, Parsed parsed) {
+        UUID org = sender.orgId();
+        if (!people.isAdmin(org, sender.id())) {
+            return say(REQUESTS_ADMIN_ONLY);
+        }
+        List<Outgoing> problem = new ArrayList<>();
+        SupportRequest request = openRequest(org, parsed.refNo(), problem, "talep ata", parsed.rest());
+        if (request == null) {
+            return problem;
+        }
+        long no = request.refNo();
+        String rest = parsed.rest() == null ? "" : parsed.rest().replaceAll("\\s+", " ").strip();
+        // "Ad Soyad, yarın" — or without the comma, where the date is whatever
+        // the last words read as.
+        String typedName = rest;
+        String typedDate = "";
+        int comma = rest.lastIndexOf(',');
+        if (comma >= 0) {
+            typedName = rest.substring(0, comma).strip();
+            typedDate = rest.substring(comma + 1).replaceFirst("(?i)^\\s*termin\\s*:?\\s*", "").strip();
+        } else {
+            String[] words = rest.isEmpty() ? new String[0] : rest.split(" ");
+            for (int take = Math.min(3, words.length - 1); take >= 1; take--) {
+                String tail = String.join(" ", List.of(words).subList(words.length - take, words.length));
+                if (DueDateParser.parse(tail, taskService.today()).isPresent()) {
+                    typedName = String.join(" ", List.of(words).subList(0, words.length - take));
+                    typedDate = tail;
+                    break;
+                }
+            }
+        }
+        if (typedName.isEmpty()) {
+            return ask("*T" + no + "* kime verilecek? Bu mesajı yanıtlayıp yazın: *Ad Soyad, yarın*", "talep ata " + no);
+        }
+        Who assignee = who(org, typedName);
+        if (assignee.person() == null) {
+            return ask(assignee.problem() + "\nBu mesajı yanıtlayıp tekrar yazın: *Ad Soyad, yarın*", "talep ata " + no);
+        }
+        Optional<LocalDate> due = DueDateParser.parse(typedDate, taskService.today());
+        if (due.isEmpty() || due.get().isBefore(taskService.today())) {
+            return ask("*T" + no + "* için termin de yazın; bu mesajı yanıtlayın: *yarın*, *cuma*, *3 gün* ya da *15.01*",
+                    "talep ata " + no + " " + assignee.person().fullName() + ",");
+        }
+        String words = request.body().replaceAll("\\s+", " ").strip();
+        String title = words.length() > MAX_TITLE ? words.substring(0, MAX_TITLE - 1) + "…" : words;
+        Task task = taskService.assign(org, TaskKind.TASK, title,
+                "Talep T" + no + " — " + request.requesterLabel() + "\n" + request.body(),
+                sender.id(), assignee.person().id(), null, due.get());
+        if (!requests.markAssigned(org, request.id(), task.id(), sender.id())) {
+            // Decided by somebody else a moment ago: the task made here is undone with this command.
+            throw new RequestTaken();
+        }
+        String date = DAY.format(due.get());
+        List<Outgoing> out = new ArrayList<>();
+        boolean self = assignee.person().id().equals(sender.id());
+        out.add(Outgoing.reply("*T" + no + "* → " + assignee.person().fullName() + ", iş *#" + task.refNo()
+                + "*. Termin: " + date + (self ? "\nKabul için: *kabul " + task.refNo() + "*" : ""), task.id()));
+        if (!self && assignee.person().active()) {
+            out.add(new Outgoing(assignee.person(), "Yeni iş *#" + task.refNo() + "*: " + task.title()
+                    + "\nVeren: " + sender.fullName()
+                    + "\nTalep eden: " + request.requesterLabel()
+                    + "\nTermin: " + date
+                    + "\nKabul için bu mesajı yanıtlayıp *kabul* yazın; başka tarih önerecekseniz tarihi yazın"
+                    + "\nYapamıyorsanız: *ret " + task.refNo() + "* · Üst amirinize: *devret " + task.refNo() + "*",
+                    task.id(), null, null, "kabul " + task.refNo()));
+        }
+        if (request.requesterPersonId() != null && !request.requesterPersonId().equals(assignee.person().id())) {
+            tellPerson(out, sender, request.requesterPersonId(), "Talebiniz *T" + no + "* "
+                    + assignee.person().fullName() + " adlı kişiye verildi. Hedef tarih: " + date);
+        }
+        return out;
+    }
+
+    private List<Outgoing> dismissRequest(Person sender, Parsed parsed) {
+        UUID org = sender.orgId();
+        if (!people.isAdmin(org, sender.id())) {
+            return say(REQUESTS_ADMIN_ONLY);
+        }
+        List<Outgoing> problem = new ArrayList<>();
+        SupportRequest request = openRequest(org, parsed.refNo(), problem, "talep kapat", "");
+        if (request == null) {
+            return problem;
+        }
+        if (!requests.markDismissed(org, request.id(), sender.id())) {
+            throw new RequestTaken();
+        }
+        List<Outgoing> out = new ArrayList<>();
+        out.add(Outgoing.reply("*T" + request.refNo() + "* kapatıldı; iş açılmadı."));
+        if (request.requesterPersonId() != null) {
+            tellPerson(out, sender, request.requesterPersonId(), "Talebiniz *T" + request.refNo()
+                    + "* yönetici tarafından kapatıldı; iş açılmadı — " + sender.fullName());
+        }
+        return out;
+    }
+
+    /** Word to somebody that is not about a task they can act on. */
+    private void tellPerson(List<Outgoing> out, Person sender, UUID personId, String text) {
+        if (personId == null || personId.equals(sender.id())) {
+            return;
+        }
+        people.find(sender.orgId(), personId).filter(Person::active)
+                .ifPresent(person -> out.add(Outgoing.to(person, text, null)));
     }
 
     // ---------- handing out ----------
@@ -438,6 +736,11 @@ public class TaskConversation implements ConversationHandler {
         switch (parsed.verb()) {
             case ACCEPT -> {
                 Optional<LocalDate> due = DueDateParser.parse(rest, taskService.today());
+                if (due.isEmpty() && task.dueDate() != null && !task.dueDate().isBefore(taskService.today())
+                        && (rest.isBlank() || CommandParser.agrees(rest))) {
+                    // Handed out with a date: a plain yes takes that date.
+                    due = Optional.of(task.dueDate());
+                }
                 if (due.isEmpty()) {
                     return ask(dateHint("kabul", no), "kabul " + no);
                 }
@@ -543,6 +846,12 @@ public class TaskConversation implements ConversationHandler {
                     if (closing) {
                         tell(out, sender, task.assignerId(), closed, task);
                     }
+                    requests.findByTask(org, task.id())
+                            .filter(request -> request.requesterPersonId() != null)
+                            .filter(request -> !request.requesterPersonId().equals(task.assigneeId())
+                                    && !request.requesterPersonId().equals(task.assignerId()))
+                            .ifPresent(request -> tellPerson(out, sender, request.requesterPersonId(),
+                                    "Talebiniz *T" + request.refNo() + "* tamamlandı.\n" + task.title()));
                 } else {
                     String approver = name(org, task.closureApproverId());
                     out.add(Outgoing.reply("*#" + no + "* kontrol onayı verildi. Kapanış onayı için "

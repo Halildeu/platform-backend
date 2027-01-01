@@ -289,6 +289,7 @@ jobs:
               "com.example.siteops.channel.ChannelPostgresIntegrationTest",
               "com.example.siteops.channel.TaskConversationPostgresIntegrationTest",
               "com.example.siteops.channel.PictureShowPostgresIntegrationTest",
+              "com.example.siteops.channel.RequestDeskPostgresIntegrationTest",
           }
           seen = set()
           for path in glob.glob("site-ops-service/target/surefire-reports/TEST-*PostgresIntegrationTest*.xml"):

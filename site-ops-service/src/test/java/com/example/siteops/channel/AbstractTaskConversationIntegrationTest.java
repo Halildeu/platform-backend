@@ -540,6 +540,8 @@ abstract class AbstractTaskConversationIntegrationTest {
                   FROM inbound_message
                 """).query(String.class).single().toLowerCase()).isIn("unknown_sender||false", "unknown_sender||f");
         assertThat(count("outbound_message")).isZero();
+        // Requests from outside the directory are not taken unless switched on.
+        assertThat(count("support_request")).isZero();
     }
 
     // ---------- answering by replying ----------
@@ -553,6 +555,7 @@ abstract class AbstractTaskConversationIntegrationTest {
                                 + "komut yazmanız gerekmez.",
                         "*İşlerim* — bu mesajı yanıtlayın, üzerinizdeki işleri göstereyim.",
                         "*İş ver* — bu mesajı yanıtlayıp yazın: *Ad Soyad: iş tanımı*",
+                        "*Talep bildir* — bir sorunu ya da isteği yöneticiye iletmek için yanıtlayıp yazın.",
                         "*Kişiler* — yanıtlayın, listede kayıtlı kişileri göstereyim.");
 
         // Handing out: only the name and the work are written.
@@ -688,6 +691,8 @@ abstract class AbstractTaskConversationIntegrationTest {
 
         people.setAdmin(ORG, director.id(), true);
         say(director, "menü");
+        // Two people's menus are more than one sending round carries.
+        sender.runOnce();
         sender.runOnce();
         String national = "5" + String.format("%09d", ThreadLocalRandom.current().nextInt(300_000_000, 599_999_999));
         answer(director, "Kemal Usta, " + national, sentId(director, "*Kişi ekle*%"));
