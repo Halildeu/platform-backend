@@ -301,6 +301,42 @@ abstract class AbstractPictureShowIntegrationTest {
     }
 
     @Test
+    void aJobGivenToSeveralUnderAPictureShowsEachOfThemThatPicture() throws Exception {
+        String photo = photo(director, "iş ver Murat Kaya, Murat Yıldız: Çatlak onarımı");
+
+        long last = jdbc.sql("SELECT MAX(ref_no) FROM task WHERE org_id = :org").param("org", ORG)
+                .query(Long.class).single();
+        assertThat(taskRepository.countGuidePictures(ORG, taskRepository.findByRefNo(ORG, last - 1).orElseThrow().id()))
+                .isEqualTo(1);
+        assertThat(taskRepository.countGuidePictures(ORG, taskRepository.findByRefNo(ORG, last).orElseThrow().id()))
+                .isEqualTo(1);
+        assertThat(jdbc.sql("SELECT body FROM outbound_message WHERE person_id = :p").param("p", director.id())
+                .query(String.class).single()).endsWith("Fotoğraf işlere eklendi.");
+        assertThat(pictureLines(engineer)).containsExactly("picture of " + photo + " in " + chat(director) + "|*#"
+                + (last - 1) + "* açıklama fotoğrafı — Halil Demir");
+        assertThat(pictureLines(foreman)).containsExactly("picture of " + photo + " in " + chat(director) + "|*#"
+                + last + "* açıklama fotoğrafı — Halil Demir");
+    }
+
+    @Test
+    void aNonconformanceOpenedUnderAPictureCarriesThatPicture() throws Exception {
+        String photo = photo(quality, "ncr Murat Kaya: Kolon paspayı yetersiz");
+
+        long no = jdbc.sql("SELECT MAX(ref_no) FROM task WHERE org_id = :org").param("org", ORG)
+                .query(Long.class).single();
+        Task ncr = taskRepository.findByRefNo(ORG, no).orElseThrow();
+        assertThat(ncr.kind()).isEqualTo(TaskKind.NCR);
+        assertThat(taskRepository.countGuidePictures(ORG, ncr.id())).isEqualTo(1);
+        assertThat(queuedFor(engineer)).containsExactly(
+                "text|Yeni NCR *#" + no + "*: Kolon paspayı yetersiz",
+                "picture of " + photo + " in " + chat(quality) + "|*#" + no + "* açıklama fotoğrafı — Zeynep Aksoy");
+        // The picture of the fault is not the proof that it was put right.
+        tasks.apply(ORG, ncr.id(), new TaskCommand.Accept(engineer.id(), tasks.today().plusDays(1)));
+        say(engineer, "yaptım " + no);
+        assertThat(reload(ncr).status()).isEqualTo(TaskStatus.ACCEPTED);
+    }
+
+    @Test
     void onlyThePeopleOnAnOpenTaskPutPicturesOnItAndOnlyPictures() throws Exception {
         Task task = accepted(null);
         long no = task.refNo();

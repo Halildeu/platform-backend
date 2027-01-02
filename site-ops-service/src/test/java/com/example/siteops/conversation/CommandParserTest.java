@@ -159,6 +159,46 @@ class CommandParserTest {
     }
 
     @ParameterizedTest
+    @CsvSource(delimiter = '|', nullValues = "-", value = {
+            "bağlı iş 12 Murat Kaya: Karot makinesi kiralama | LINKED | 12 | Murat Kaya: Karot makinesi kiralama",
+            "Bağlı iş #7 Zeynep Aksoy, Murat Kaya: Numune | LINKED | 7 | Zeynep Aksoy, Murat Kaya: Numune",
+            "alt iş Murat Kaya: Demir siparişi | LINKED | - | Murat Kaya: Demir siparişi",
+            "bağlı iş 12 | LINKED | 12 | ''", "bağlı iş | LINKED | - | ''",
+            "Bağlı iş gibi düşünebiliriz | NONE | - | Bağlı iş gibi düşünebiliriz",
+            "bağlı iş 12 Murat'a ver | NONE | - | bağlı iş 12 Murat'a ver",
+            "verdiklerim | LIST_GIVEN | - | ''", "Verdiğim işler | LIST_GIVEN | - | ''",
+            "verdiklerim neler acaba | NONE | - | verdiklerim neler acaba"})
+    void aTaskOpenedForAnotherNamesThatTaskAndThenReadsLikeHandingOut(String words, Verb verb, Long refNo,
+            String rest) {
+        Parsed parsed = CommandParser.parse(words);
+
+        assertThat(parsed.verb()).isEqualTo(verb);
+        assertThat(parsed.refNo()).isEqualTo(refNo);
+        assertThat(parsed.rest()).isEqualTo(rest);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', nullValues = "-", value = {
+            "ncr Murat Kaya: Kolon paspayı yetersiz | OPEN_NCR | Murat Kaya: Kolon paspayı yetersiz",
+            "NCR aç Murat Kaya: 3. kat döşeme segregasyon | OPEN_NCR | Murat Kaya: 3. kat döşeme segregasyon",
+            "uygunsuzluk Zeynep Aksoy: Numune alınmadı | OPEN_NCR | Zeynep Aksoy: Numune alınmadı",
+            "gözlem Murat Yıldız: 12 korkuluk eksik | OPEN_OBSERVATION | Murat Yıldız: 12 korkuluk eksik",
+            "Observation Murat Kaya: Baret takılmıyor | OPEN_OBSERVATION | Murat Kaya: Baret takılmıyor",
+            "ncr | OPEN_NCR | ''", "gözlem aç | OPEN_OBSERVATION | ''",
+            "ncrlar | LIST_NCR | ''", "NCR'lar | LIST_NCR | ''", "açık ncrlar | LIST_NCR | ''",
+            "gözlemler | LIST_OBSERVATIONS | ''", "Gözlem listesi | LIST_OBSERVATIONS | ''",
+            "NCR açmak istiyorum | NONE | NCR açmak istiyorum",
+            "Gözlem yaparken şunu gördüm | NONE | Gözlem yaparken şunu gördüm",
+            "ncr 12 | NONE | ncr 12", "ncrlar kimde | NONE | ncrlar kimde"})
+    void aNonconformanceOrAnObservationIsOpenedLikeATaskAndListedByItsName(String words, Verb verb, String rest) {
+        Parsed parsed = CommandParser.parse(words);
+
+        assertThat(parsed.verb()).isEqualTo(verb);
+        assertThat(parsed.refNo()).isNull();
+        assertThat(parsed.rest()).isEqualTo(rest);
+    }
+
+    @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
             "foto ekle şuraya bir şey | NONE", "Fotoğraf eklemeyi özellik olarak ekle | NONE",
             "ek süre 5 cuma | GIVE_TIME", "foto 2 | PICTURES", "ek olarak şunu söyleyeyim | NONE"})

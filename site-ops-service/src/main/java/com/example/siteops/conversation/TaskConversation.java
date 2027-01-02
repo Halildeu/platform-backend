@@ -66,12 +66,16 @@ public class TaskConversation implements ConversationHandler {
     private static final int MAX_NAME = 100;
     /** The most pictures one "foto" request is answered with. */
     private static final int MAX_PICTURES_ON_REQUEST = 10;
+    /** How many people one command can hand the same job to. */
+    private static final int MAX_ASSIGNEES = 10;
     /** The words that can go with a picture that shows the work. */
     private static final int MAX_GUIDE_NOTE = 180;
     private static final int MAX_TITLE = 300;
     private static final Pattern TRAILING_APPROVER =
             Pattern.compile("(?is)^(.*?)[\\s,;]+onay\\s*:\\s*(.+)$");
     private static final Pattern TRAILING_NUMBER = Pattern.compile("(?s)^(.*?)\\s*\\b([0-9]{1,2})$");
+    private static final List<TaskStatus> NOT_FINAL = Arrays.stream(TaskStatus.values())
+            .filter(status -> !status.isFinal()).toList();
     private static final List<TaskStatus> OPEN_FOR_HOLDER =
             Arrays.stream(TaskStatus.values()).filter(TaskStatus::isOpenForHolder).toList();
 
@@ -94,7 +98,7 @@ public class TaskConversation implements ConversationHandler {
     /** How many undecided requests one number outside the directory may have at a time. */
     /** Commands that only look something up: a reader's reading of these runs without asking. */
     private static final Set<Verb> LOOKS_UP = Set.of(Verb.LIST_MINE, Verb.HELP, Verb.MENU, Verb.LIST_PEOPLE,
-            Verb.LIST_REQUESTS, Verb.PICTURES);
+            Verb.LIST_REQUESTS, Verb.PICTURES, Verb.LIST_GIVEN, Verb.LIST_NCR, Verb.LIST_OBSERVATIONS);
     private static final int MAX_READ = 600;
     private static final int MAX_READ_ANSWER = 700;
     /** A proposed command has to fit, with the yes-only mark, where offers are kept. */
@@ -128,6 +132,12 @@ public class TaskConversation implements ConversationHandler {
             Kullanabileceğiniz komutlar:
             *işlerim* — üzerinizdeki ve onayınızı bekleyen işler
             *iş ver Ad Soyad: iş tanımı* — birine iş verir; bir fotoğrafın açıklamasına yazarsanız fotoğraf işe eklenir
+            *iş ver Ad Soyad, Ad Soyad: iş tanımı* — aynı işi birden çok kişiye verir; her birinin işi ayrı numarayla izlenir
+            *bağlı iş 12 Ad Soyad: iş tanımı* — 12 numaralı iş için gereken başka bir işi açar (satın alma, ön hazırlık)
+            *verdiklerim* — verdiğiniz ve henüz kapanmamış işler
+            *ncr Ad Soyad: uygunsuzluk tanımı* — uygunsuzluk (NCR) açar, düzeltmesi için o kişiye verir; fotoğrafın açıklamasına yazılabilir
+            *gözlem Ad Soyad: gözlem tanımı* — saha gözlemi (observation) açar, giderilmesi için o kişiye verir
+            *ncrlar*, *gözlemler* — açık NCR'lar ve gözlemler; iş gibi kabul edilir, fotoğrafla *yaptım* denir, *onay* ile kapanır
             *kabul 12 yarın* — işi kabul eder, termin verir (yarın, cuma, 3 gün, 15.01)
             *ret 12* — işi reddeder
             *devret 12* — işi üst amirinize devreder
@@ -384,6 +394,12 @@ public class TaskConversation implements ConversationHandler {
             case HELP -> List.of(Outgoing.reply(HELP));
             case MENU -> menu(sender);
             case LIST_PEOPLE -> List.of(Outgoing.reply(directory(sender)));
+            case LIST_GIVEN -> List.of(Outgoing.reply(given(sender)));
+            case LIST_NCR -> List.of(Outgoing.reply(openOfKind(sender, TaskKind.NCR)));
+            case LIST_OBSERVATIONS -> List.of(Outgoing.reply(openOfKind(sender, TaskKind.OBSERVATION)));
+            case OPEN_NCR -> guarded(null, () -> assign(sender, message, parsed.rest(), null, TaskKind.NCR));
+            case OPEN_OBSERVATION ->
+                    guarded(null, () -> assign(sender, message, parsed.rest(), null, TaskKind.OBSERVATION));
             case ADD_PERSON -> guarded(null, () -> addPerson(sender, parsed.rest()));
             case NEW_REQUEST -> guarded(null, () -> newRequest(sender, message, parsed.rest()));
             case LIST_REQUESTS -> listRequests(sender);
@@ -412,24 +428,25 @@ public class TaskConversation implements ConversationHandler {
         List<Task> held = tasks.findHeldBy(org, person.id(), OPEN_FOR_HOLDER);
         if (!held.isEmpty()) {
             blocks.add(block("Üzerinizdeki işler", held,
-                    task -> "#" + task.refNo() + " " + task.title() + " — " + standing(task, today)));
+                    task -> "#" + task.refNo() + " " + listed(task) + " — " + standing(task, today)
+                            + links(org, task)));
         }
         List<Task> review = tasks.findAwaitingReviewBy(org, person.id());
         if (!review.isEmpty()) {
             blocks.add(block("Kontrolünüzü bekleyenler", review,
-                    task -> "#" + task.refNo() + " " + task.title() + " — " + name(org, task.assigneeId())
+                    task -> "#" + task.refNo() + " " + listed(task) + " — " + name(org, task.assigneeId())
                             + " tamamladı: *onay " + task.refNo() + "* / *iade " + task.refNo() + "*"));
         }
         List<Task> closure = tasks.findAwaitingClosureBy(org, person.id());
         if (!closure.isEmpty()) {
             blocks.add(block("Kapanış onayınızı bekleyenler", closure,
-                    task -> "#" + task.refNo() + " " + task.title() + " — *onay " + task.refNo()
+                    task -> "#" + task.refNo() + " " + listed(task) + " — *onay " + task.refNo()
                             + "* / *iade " + task.refNo() + "*"));
         }
         List<Task> declined = tasks.findDeclinedAssignedBy(org, person.id());
         if (!declined.isEmpty()) {
             blocks.add(block("Reddedilen işleriniz", declined,
-                    task -> "#" + task.refNo() + " " + task.title() + " — " + name(org, task.assigneeId())
+                    task -> "#" + task.refNo() + " " + listed(task) + " — " + name(org, task.assigneeId())
                             + " reddetti: *aktar " + task.refNo() + " Ad Soyad* / *iptal " + task.refNo() + "*"));
         }
         return blocks.isEmpty() ? NOTHING_OPEN : String.join("\n\n", blocks);
@@ -442,6 +459,65 @@ public class TaskConversation implements ConversationHandler {
             text.append("\n… ve ").append(list.size() - MAX_LINES).append(" iş daha");
         }
         return text.toString();
+    }
+
+    /** What a task is tied to: the job it was opened for, or what is still open for it. */
+    private String links(UUID org, Task task) {
+        Optional<Task> parent = tasks.findParent(org, task.id());
+        if (parent.isPresent()) {
+            return " (bağlı: #" + parent.get().refNo() + ")";
+        }
+        List<Task> open = tasks.findLinked(org, task.id()).stream().filter(linked -> !linked.status().isFinal())
+                .toList();
+        return open.isEmpty() ? "" : " (bağlı açık iş: " + refs(open) + ")";
+    }
+
+    private static String refs(List<Task> list) {
+        return list.stream().map(task -> "#" + task.refNo()).collect(java.util.stream.Collectors.joining(", "));
+    }
+
+    /** The open tasks a person handed out, and where each one stands. */
+    private String given(Person person) {
+        UUID org = person.orgId();
+        LocalDate today = taskService.today();
+        List<Task> list = tasks.findGivenBy(org, person.id(), NOT_FINAL);
+        if (list.isEmpty()) {
+            return "Verdiğiniz açık iş yok.";
+        }
+        return block("Verdiğiniz açık işler", list, task -> "#" + task.refNo() + " " + listed(task) + " — "
+                + name(org, task.assigneeId()) + " · " + progress(task, today) + links(org, task));
+    }
+
+    /** Where a task stands, said about whoever holds it. */
+    private static String progress(Task task, LocalDate today) {
+        return switch (task.status()) {
+            case ASSIGNED -> "kabul bekleniyor";
+            case REJECTED -> "reddetti";
+            case ESCALATED -> "üst amirine devredildi";
+            case DONE_REPORTED -> "tamamladı, kontrol bekliyor";
+            case CLOSURE_PENDING -> "kapanış onayı bekliyor";
+            case RETURNED -> "düzeltmede" + due(task, today);
+            default -> "termin" + due(task, today);
+        };
+    }
+
+    /**
+     * The nonconformances or observations that are not over yet. An admin
+     * sees all of them; anybody else those they opened, hold or sign off.
+     */
+    private String openOfKind(Person person, TaskKind kind) {
+        UUID org = person.orgId();
+        LocalDate today = taskService.today();
+        boolean admin = people.isAdmin(org, person.id());
+        List<Task> list = tasks.findOpenOfKind(org, kind).stream()
+                .filter(task -> admin || isParty(person, task)).toList();
+        String heading = kind == TaskKind.NCR ? "Açık NCR'lar" : "Açık gözlemler";
+        if (list.isEmpty()) {
+            return kind == TaskKind.NCR ? "Açık NCR yok." : "Açık gözlem yok.";
+        }
+        return block(heading, list, task -> "#" + task.refNo() + " " + task.title() + " — "
+                + name(org, task.assigneeId()) + " · " + progress(task, today)
+                + " (açan: " + name(org, task.assignerId()) + ")");
     }
 
     private static String standing(Task task, LocalDate today) {
@@ -871,11 +947,36 @@ public class TaskConversation implements ConversationHandler {
     // ---------- handing out ----------
 
     private List<Outgoing> assign(Person sender, InboundMessage message, String rest) {
+        return assign(sender, message, rest, null, TaskKind.TASK);
+    }
+
+    private List<Outgoing> assign(Person sender, InboundMessage message, String rest, Task parent) {
+        return assign(sender, message, rest, parent, TaskKind.TASK);
+    }
+
+    /**
+     * Hands a task out: to one person, or the same job to several, each with a
+     * task of their own. {@code parent} is the task it is opened for, if any.
+     * A nonconformance or an observation is handed out the same way and
+     * runs the same course; only what it is called differs.
+     */
+    private List<Outgoing> assign(Person sender, InboundMessage message, String rest, Task parent, TaskKind kind) {
+        UUID org = sender.orgId();
         int colon = rest.indexOf(':');
         if (colon < 1 || colon == rest.length() - 1) {
-            return ask("Şöyle yazın: *iş ver Ad Soyad: iş tanımı*\n"
-                    + "Kapanışı başka biri onaylayacaksa sona ekleyin: *, onay: Ad Soyad*\n"
-                    + "Bu mesajı yanıtlayarak yalnız *Ad Soyad: iş tanımı* da yazabilirsiniz.", "iş ver");
+            if (kind != TaskKind.TASK) {
+                String word = kind == TaskKind.NCR ? "ncr" : "gözlem";
+                return ask("Şöyle yazın: *" + word + " Ad Soyad: " + (kind == TaskKind.NCR ? "uygunsuzluk" : "gözlem")
+                        + " tanımı*\nFotoğrafı varsa fotoğrafın açıklamasına yazın; fotoğraf kayda eklenir.\n"
+                        + "Bu mesajı yanıtlayarak yalnız *Ad Soyad: tanım* da yazabilirsiniz.", word);
+            }
+            return parent != null
+                    ? ask("Şöyle yazın: *bağlı iş " + parent.refNo() + " Ad Soyad: iş tanımı*\n"
+                            + "Bu mesajı yanıtlayarak yalnız *Ad Soyad: iş tanımı* da yazabilirsiniz.",
+                            "bağlı iş " + parent.refNo())
+                    : ask("Şöyle yazın: *iş ver Ad Soyad: iş tanımı*\n"
+                            + "Kapanışı başka biri onaylayacaksa sona ekleyin: *, onay: Ad Soyad*\n"
+                            + "Bu mesajı yanıtlayarak yalnız *Ad Soyad: iş tanımı* da yazabilirsiniz.", "iş ver");
         }
         String title = rest.substring(colon + 1);
         String approverName = null;
@@ -886,61 +987,137 @@ public class TaskConversation implements ConversationHandler {
         }
         title = title.replaceAll("\\s+", " ").strip();
         if (title.isEmpty()) {
-            return say("İş tanımı boş olamaz. Örnek: *iş ver Ad Soyad: 3. kat kalıp sökümü*");
+            return say(kind == TaskKind.TASK ? "İş tanımı boş olamaz. Örnek: *iş ver Ad Soyad: 3. kat kalıp sökümü*"
+                    : "Tanım boş olamaz.");
         }
         if (title.length() > MAX_TITLE) {
-            return say("İş tanımı en fazla " + MAX_TITLE + " karakter olabilir; kısaltıp tekrar yazın.");
+            return say((kind == TaskKind.TASK ? "İş tanımı" : "Tanım") + " en fazla " + MAX_TITLE
+                    + " karakter olabilir; kısaltıp tekrar yazın.");
         }
-        Who assignee = who(sender.orgId(), rest.substring(0, colon));
-        if (assignee.person() == null) {
-            return say(assignee.problem());
+        // Several names, with commas or "ve" between them: the same job for each.
+        String[] typedNames = Arrays.stream(rest.substring(0, colon).split("\\s*,\\s*|\\s+ve\\s+"))
+                .filter(name -> !name.isBlank()).toArray(String[]::new);
+        List<Person> assignees = new ArrayList<>();
+        for (String typed : typedNames) {
+            Who found = who(org, typed);
+            if (found.person() == null) {
+                // Nothing is opened unless everybody named is known.
+                return say(typedNames.length > 1 ? "*" + typed.strip() + "*: " + found.problem() : found.problem());
+            }
+            if (assignees.stream().noneMatch(person -> person.id().equals(found.person().id()))) {
+                assignees.add(found.person());
+            }
+        }
+        if (assignees.isEmpty()) {
+            return say("Kişinin adını yazın.");
+        }
+        if (assignees.size() > MAX_ASSIGNEES) {
+            return say("Bir iş en fazla " + MAX_ASSIGNEES + " kişiye birden verilebilir.");
         }
         Person approver = null;
         if (approverName != null) {
-            Who found = who(sender.orgId(), approverName);
+            Who found = who(org, approverName);
             if (found.person() == null) {
                 return say("Kapanış onayı için: " + found.problem());
             }
             approver = found.person();
         }
-        Task task = taskService.assign(sender.orgId(), TaskKind.TASK, title, null,
-                sender.id(), assignee.person().id(), approver == null ? null : approver.id());
+        UUID approverId = approver == null ? null : approver.id();
+        boolean many = assignees.size() > 1;
+        boolean pictured = false;
+        List<Task> opened = new ArrayList<>();
+        List<Outgoing> notices = new ArrayList<>();
+        for (Person assignee : assignees) {
+            Task task = parent == null
+                    ? taskService.assign(org, kind, title, null, sender.id(), assignee.id(), approverId)
+                    : taskService.assignLinked(org, parent.id(), kind, title, sender.id(), assignee.id(),
+                            approverId);
+            opened.add(task);
+            // Written under a picture: the picture shows the work and goes on the task.
+            boolean shown = message.hasMedia() && isPicture(message.mediaMime())
+                    && taskService.addGuidePictures(org, task.id(), sender.id(),
+                            List.of(evidence(message.providerMessageId(), message.mediaMime())), null) == 1;
+            pictured |= shown;
+            if (assignee.id().equals(sender.id())) {
+                continue;
+            }
+            // Answering the notice with only a date accepts the task.
+            notices.add(new Outgoing(assignee, newTask(task, sender.fullName())
+                    + (parent == null ? "" : "\nBağlı olduğu iş: *#" + parent.refNo() + "* " + parent.title())
+                    + (shown && !showPictures ? "\nİşe 1 açıklama fotoğrafı eklendi." : ""), task.id(),
+                    null, null, "kabul " + task.refNo()));
+            if (shown && showPictures) {
+                notices.add(Outgoing.picture(assignee, "*#" + task.refNo() + "* açıklama fotoğrafı — "
+                        + sender.fullName(), task.id(),
+                        new PictureRef(message.chatId(), message.providerMessageId())));
+            }
+        }
 
-        List<Outgoing> out = new ArrayList<>();
-        String opened = "*#" + task.refNo() + "* açıldı → " + assignee.person().fullName() + "\n" + task.title();
+        Task first = opened.get(0);
+        StringBuilder text = new StringBuilder();
+        if (many) {
+            text.append(opened.size()).append(' ').append(kindName(kind)).append(" açıldı: ").append(first.title());
+            for (int i = 0; i < opened.size(); i++) {
+                text.append("\n*#").append(opened.get(i).refNo()).append("* → ").append(assignees.get(i).fullName());
+            }
+        } else {
+            text.append(kind == TaskKind.TASK ? "" : kindTitle(kind) + " ")
+                    .append("*#").append(first.refNo()).append("* açıldı → ").append(assignees.get(0).fullName())
+                    .append('\n').append(first.title());
+        }
+        if (parent != null) {
+            text.append("\n*#").append(parent.refNo()).append("* işine bağlı: ").append(parent.title());
+        }
         if (approver != null) {
-            opened += "\nKapanış onayı: " + approver.fullName();
+            text.append("\nKapanış onayı: ").append(approver.fullName());
         }
-        if (assignee.person().id().equals(sender.id())) {
-            opened += "\nTermin için: *kabul " + task.refNo() + " yarın*";
+        for (int i = 0; i < opened.size(); i++) {
+            if (assignees.get(i).id().equals(sender.id())) {
+                text.append("\nTermin için: *kabul ").append(opened.get(i).refNo()).append(" yarın*");
+            }
         }
-        // Written under a picture: the picture shows the work and goes on the task.
-        boolean pictured = message.hasMedia() && isPicture(message.mediaMime())
-                && taskService.addGuidePictures(sender.orgId(), task.id(), sender.id(),
-                        List.of(evidence(message.providerMessageId(), message.mediaMime())), null) == 1;
         if (pictured) {
-            opened += "\nFotoğraf işe eklendi.";
+            text.append(many ? "\nFotoğraf işlere eklendi." : "\nFotoğraf işe eklendi.");
         }
-        out.add(Outgoing.reply(opened, task.id()));
-        // Answering the notice with only a date accepts the task.
-        people.find(sender.orgId(), assignee.person().id()).filter(Person::active)
-                .filter(person -> !person.id().equals(sender.id()))
-                .ifPresent(person -> {
-                    out.add(new Outgoing(person, newTask(task, sender.fullName())
-                            + (pictured && !showPictures ? "\nİşe 1 açıklama fotoğrafı eklendi." : ""), task.id(),
-                            null, null, "kabul " + task.refNo()));
-                    if (pictured && showPictures) {
-                        out.add(Outgoing.picture(person, "*#" + task.refNo() + "* açıklama fotoğrafı — "
-                                + sender.fullName(), task.id(),
-                                new PictureRef(message.chatId(), message.providerMessageId())));
-                    }
-                });
+        List<Outgoing> out = new ArrayList<>();
+        out.add(Outgoing.reply(text.toString(), many ? null : first.id()));
+        out.addAll(notices);
+        if (parent != null) {
+            // Whoever else the job belongs to hears what was opened for it.
+            StringBuilder linked = new StringBuilder("*#" + parent.refNo() + "* işine bağlı iş açıldı — "
+                    + sender.fullName() + "\n" + parent.title());
+            for (int i = 0; i < opened.size(); i++) {
+                linked.append("\n*#").append(opened.get(i).refNo()).append("* → ")
+                        .append(assignees.get(i).fullName()).append(": ").append(first.title());
+            }
+            tellOnce(out, sender, parent.assigneeId(), linked.toString(), parent);
+            tellOnce(out, sender, parent.assignerId(), linked.toString(), parent);
+        }
         return out;
+    }
+
+    /** What a record is called inside a sentence. */
+    private static String kindName(TaskKind kind) {
+        return switch (kind) {
+            case NCR -> "NCR";
+            case OBSERVATION -> "gözlem";
+            default -> "iş";
+        };
+    }
+
+    /** What a record is called at the start of a line. */
+    private static String kindTitle(TaskKind kind) {
+        return kind == TaskKind.OBSERVATION ? "Gözlem" : kindName(kind);
+    }
+
+    /** The title as it stands in a list: what is no ordinary task says what it is. */
+    private static String listed(Task task) {
+        return (task.kind() == TaskKind.TASK ? "" : "[" + kindTitle(task.kind()) + "] ") + task.title();
     }
 
     private static String newTask(Task task, String from) {
         long no = task.refNo();
-        return "Yeni iş *#" + no + "*: " + task.title()
+        return "Yeni " + kindName(task.kind()) + " *#" + no + "*: " + task.title()
                 + "\nVeren: " + from
                 + "\nKabul için bu mesajı yanıtlayıp termin yazın: *yarın*, *cuma*, *3 gün* ya da *15.01*"
                 + "\nYapamıyorsanız: *ret " + no + "* · Üst amirinize: *devret " + no + "*";
@@ -1077,11 +1254,16 @@ public class TaskConversation implements ConversationHandler {
                             + "ya da gönderirken açıklamasına *yaptım " + no + "* yazın.", "yaptım " + no);
                 }
                 taskService.reportDoneWithMessages(org, task.id(), sender.id(), photos);
+                // Finished while something opened for it is not: said, not forbidden.
+                List<Task> stillOpen = tasks.findLinked(org, task.id()).stream()
+                        .filter(linked -> !linked.status().isFinal()).toList();
+                String unfinished = stillOpen.isEmpty() ? ""
+                        : "\nDikkat: bu işe bağlı " + stillOpen.size() + " iş hâlâ açık: " + refs(stillOpen);
                 out.add(Outgoing.reply("*#" + no + "* tamamlandı olarak bildirildi (" + photos.size()
-                        + " fotoğraf). Kontrol: " + name(org, task.assignerId()), task.id()));
+                        + " fotoğraf). Kontrol: " + name(org, task.assignerId()) + unfinished, task.id()));
                 tell(out, sender, task.assignerId(), "*#" + no + "* tamamlandı bildirildi — " + sender.fullName()
                         + ", " + photos.size() + " fotoğraf\n" + task.title()
-                        + "\nUygunsa: *onay " + no + "* · Değilse: *iade " + no + "*", task);
+                        + "\nUygunsa: *onay " + no + "* · Değilse: *iade " + no + "*" + unfinished, task);
                 show(out, sender, task.assignerId(), task);
             }
             case APPROVE -> {
@@ -1104,6 +1286,15 @@ public class TaskConversation implements ConversationHandler {
                                     && !request.requesterPersonId().equals(task.assignerId()))
                             .ifPresent(request -> tellPerson(out, sender, request.requesterPersonId(),
                                     "Talebiniz *T" + request.refNo() + "* tamamlandı.\n" + task.title()));
+                    tasks.findParent(org, task.id()).ifPresent(parent -> {
+                        long open = tasks.findLinked(org, parent.id()).stream()
+                                .filter(linked -> !linked.status().isFinal()).count();
+                        String linked = "*#" + no + "* kapandı — *#" + parent.refNo() + "* işine bağlıydı.\n"
+                                + task.title() + "\n"
+                                + (open == 0 ? "Bu işe bağlı açık iş kalmadı." : "Bu işe bağlı " + open + " iş hâlâ açık.");
+                        tellOnce(out, sender, parent.assigneeId(), linked, parent);
+                        tellOnce(out, sender, parent.assignerId(), linked, parent);
+                    });
                     tellAdmins(out, sender, task, "*#" + no + "* kapandı — " + task.title()
                             + "\nYapan: " + name(org, task.assigneeId())
                             + " · Onaylayan: " + sender.fullName()
@@ -1150,6 +1341,21 @@ public class TaskConversation implements ConversationHandler {
                     out.add(Outgoing.picture(null, caption, task.id(),
                             guide ? guides.get(i).picture() : pictures.get(i - guides.size())));
                 }
+            }
+            case LINKED -> {
+                if (!isParty(sender, task)) {
+                    return say("*#" + no + "* " + Texts.refusal(TaskRuleViolation.Code.NOT_ALLOWED));
+                }
+                if (task.status().isFinal()) {
+                    return say("*#" + no + "* " + Texts.refusal(TaskRuleViolation.Code.WRONG_STATUS));
+                }
+                Optional<Task> above = tasks.findParent(org, task.id());
+                if (above.isPresent()) {
+                    return say("*#" + no + "* zaten *#" + above.get().refNo() + "* işine bağlı; bağlı işe bağlı iş "
+                            + "açılamaz. Asıl işe bağlamak için: *bağlı iş " + above.get().refNo()
+                            + " Ad Soyad: iş tanımı*");
+                }
+                return assign(sender, message, rest == null ? "" : rest, task);
             }
             case ATTACH -> {
                 List<MessageEvidence> pictures = new ArrayList<>();
@@ -1387,7 +1593,7 @@ public class TaskConversation implements ConversationHandler {
                 yield all;
             }
             case TAKE_OVER, GIVE_TIME -> tasks.findHeldBy(org, me, List.of(TaskStatus.ESCALATED));
-            case ATTACH -> {
+            case ATTACH, LINKED -> {
                 // Open work this person gave or holds.
                 java.util.Map<UUID, Task> open = new java.util.LinkedHashMap<>();
                 tasks.findGivenBy(org, me, OPEN_FOR_HOLDER).forEach(task -> open.put(task.id(), task));
@@ -1454,6 +1660,15 @@ public class TaskConversation implements ConversationHandler {
         }
         people.find(sender.orgId(), personId).filter(Person::active)
                 .ifPresent(person -> out.add(Outgoing.to(person, text, task.id())));
+    }
+
+    /** Word to somebody who has not been told anything in this answer yet. */
+    private void tellOnce(List<Outgoing> out, Person sender, UUID personId, String text, Task task) {
+        boolean told = personId == null
+                || out.stream().anyMatch(sent -> sent.to() != null && sent.to().id().equals(personId));
+        if (!told) {
+            tell(out, sender, personId, text, task);
+        }
     }
 
     /**
@@ -1525,6 +1740,7 @@ public class TaskConversation implements ConversationHandler {
             case CANCEL -> "iptal";
             case PICTURES -> "foto";
             case ATTACH -> "foto ekle";
+            case LINKED -> "bağlı iş";
             default -> "devret";
         };
     }

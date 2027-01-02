@@ -157,6 +157,19 @@ public class TaskRepository {
                 .list();
     }
 
+    /** Every record of one kind that is not over yet, oldest number first. */
+    public List<Task> findOpenOfKind(UUID orgId, TaskKind kind) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                 FROM task
+                WHERE org_id = :orgId AND kind = :kind AND status NOT IN ('CLOSED', 'CANCELLED')
+                ORDER BY ref_no
+                """)
+                .param("orgId", orgId)
+                .param("kind", kind.name())
+                .query(TaskRepository::map)
+                .list();
+    }
+
     /** Tasks this person handed out that stand in one of the given states, oldest number first. */
     public List<Task> findGivenBy(UUID orgId, UUID assignerId, Collection<TaskStatus> statuses) {
         return jdbc.sql("SELECT " + COLUMNS + """
@@ -246,6 +259,38 @@ public class TaskRepository {
                 .param("mimeType", evidence.mimeType())
                 .param("now", OffsetDateTime.now(clock))
                 .update() == 1;
+    }
+
+    /** Says which task this one was opened for. */
+    void setParent(Task child, UUID parentId) {
+        jdbc.sql("UPDATE task SET parent_id = :parentId WHERE org_id = :orgId AND id = :id")
+                .param("parentId", parentId)
+                .param("orgId", child.orgId())
+                .param("id", child.id())
+                .update();
+    }
+
+    /** The task this one was opened for, if any. */
+    public Optional<Task> findParent(UUID orgId, UUID taskId) {
+        return jdbc.sql("SELECT parent_id FROM task WHERE org_id = :orgId AND id = :id AND parent_id IS NOT NULL")
+                .param("orgId", orgId)
+                .param("id", taskId)
+                .query(UUID.class)
+                .optional()
+                .flatMap(parentId -> find(orgId, parentId));
+    }
+
+    /** The tasks opened for this one, oldest number first. */
+    public List<Task> findLinked(UUID orgId, UUID parentId) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                 FROM task
+                WHERE org_id = :orgId AND parent_id = :parentId
+                ORDER BY ref_no
+                """)
+                .param("orgId", orgId)
+                .param("parentId", parentId)
+                .query(TaskRepository::map)
+                .list();
     }
 
     /** How many pictures were put on the task to show what is to be done. */

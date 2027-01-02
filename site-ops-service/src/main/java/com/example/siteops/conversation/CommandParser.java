@@ -13,8 +13,9 @@ final class CommandParser {
 
     enum Verb {
         LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, ASK_SUPPORT, DONE, APPROVE, SEND_BACK,
-        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES, ATTACH,
-        MENU, LIST_PEOPLE, ADD_PERSON,
+        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES, ATTACH, LINKED,
+        MENU, LIST_PEOPLE, ADD_PERSON, LIST_GIVEN,
+        OPEN_NCR, OPEN_OBSERVATION, LIST_NCR, LIST_OBSERVATIONS,
         NEW_REQUEST, LIST_REQUESTS, ASSIGN_REQUEST, DISMISS_REQUEST, NONE
     }
 
@@ -34,6 +35,12 @@ final class CommandParser {
     /** What can be done right now, one message each, answered by replying. */
     private static final Set<String> MENU = Set.of("yardim", "menu", "secenekler", "ne yapabilirim");
     private static final Set<String> LIST_PEOPLE = Set.of("kisiler", "kisi listesi", "rehber");
+    private static final Set<String> LIST_NCR = Set.of("ncrlar", "ncr lar", "ncr listesi", "acik ncrlar",
+            "acik ncr lar", "uygunsuzluklar", "acik uygunsuzluklar");
+    private static final Set<String> LIST_OBSERVATIONS = Set.of("gozlemler", "gozlem listesi", "acik gozlemler",
+            "observationlar", "observation listesi");
+    private static final Set<String> LIST_GIVEN = Set.of("verdiklerim", "verdigim isler", "verdigim isleri goster",
+            "atadiklarim", "atadigim isler");
     private static final Set<String> LIST_REQUESTS =
             Set.of("talepler", "acik talepler", "bekleyen talepler", "talep listesi");
     /** Marks an offer that is taken up by saying yes, whatever else the reply might have added. */
@@ -88,7 +95,13 @@ final class CommandParser {
             Map.entry("resim ekle", Verb.ATTACH), Map.entry("foto koy", Verb.ATTACH),
             Map.entry("fotograf koy", Verb.ATTACH), Map.entry("ek foto", Verb.ATTACH),
             Map.entry("ek fotograf", Verb.ATTACH), Map.entry("aciklama foto", Verb.ATTACH),
-            Map.entry("aciklama fotografi", Verb.ATTACH));
+            Map.entry("aciklama fotografi", Verb.ATTACH),
+            Map.entry("bagli is", Verb.LINKED), Map.entry("alt is", Verb.LINKED),
+            Map.entry("bagli gorev", Verb.LINKED),
+            Map.entry("ncr", Verb.OPEN_NCR), Map.entry("ncr ac", Verb.OPEN_NCR),
+            Map.entry("uygunsuzluk", Verb.OPEN_NCR), Map.entry("uygunsuzluk ac", Verb.OPEN_NCR),
+            Map.entry("gozlem", Verb.OPEN_OBSERVATION), Map.entry("gozlem ac", Verb.OPEN_OBSERVATION),
+            Map.entry("observation", Verb.OPEN_OBSERVATION), Map.entry("observation ac", Verb.OPEN_OBSERVATION));
 
     private CommandParser() {
     }
@@ -113,6 +126,15 @@ final class CommandParser {
         if (LIST_REQUESTS.contains(whole)) {
             return new Parsed(Verb.LIST_REQUESTS, null, "");
         }
+        if (LIST_GIVEN.contains(whole)) {
+            return new Parsed(Verb.LIST_GIVEN, null, "");
+        }
+        if (LIST_NCR.contains(whole)) {
+            return new Parsed(Verb.LIST_NCR, null, "");
+        }
+        if (LIST_OBSERVATIONS.contains(whole)) {
+            return new Parsed(Verb.LIST_OBSERVATIONS, null, "");
+        }
         String[] words = body.strip().split("\\s+");
         String first = fold(words[0]);
         int used = 1;
@@ -133,6 +155,7 @@ final class CommandParser {
         // A bare number right after the command is the task number — unless it
         // counts days or weeks ("kabul 3 gün").
         if (verb != Verb.ASSIGN && verb != Verb.ADD_PERSON && verb != Verb.NEW_REQUEST
+                && verb != Verb.OPEN_NCR && verb != Verb.OPEN_OBSERVATION
                 && words.length > used && !isCount(words, used)) {
             refNo = refNo(words[used]);
             if (refNo != null) {
@@ -144,6 +167,13 @@ final class CommandParser {
             // "foto" takes a task number and nothing else, "foto ekle" a number
             // and then a few words: a sentence that merely begins with the word
             // ("Fotoğraf eklemeyi …") is not that command.
+            return new Parsed(Verb.NONE, null, body.strip());
+        }
+        if ((verb == Verb.LINKED || verb == Verb.OPEN_NCR || verb == Verb.OPEN_OBSERVATION)
+                && !rest.isEmpty() && !rest.contains(":")) {
+            // "bağlı iş 12 Ad Soyad: tanım", "ncr Ad Soyad: tanım" — without the
+            // colon it is talk about such things ("bağlı iş gibi düşünebiliriz",
+            // "NCR açmak istiyorum"), not the command.
             return new Parsed(Verb.NONE, null, body.strip());
         }
         return new Parsed(verb, refNo, rest);
@@ -165,7 +195,9 @@ final class CommandParser {
         }
         Parsed alone = parse(prefix);
         if (alone.verb() == Verb.LIST_MINE || alone.verb() == Verb.MENU || alone.verb() == Verb.HELP
-                || alone.verb() == Verb.LIST_PEOPLE || alone.verb() == Verb.LIST_REQUESTS) {
+                || alone.verb() == Verb.LIST_PEOPLE || alone.verb() == Verb.LIST_REQUESTS
+                || alone.verb() == Verb.LIST_GIVEN || alone.verb() == Verb.LIST_NCR
+                || alone.verb() == Verb.LIST_OBSERVATIONS) {
             return alone;
         }
         return parse(prefix.contains("{}") ? prefix.replace("{}", answer) : prefix + " " + answer);
