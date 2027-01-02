@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -120,6 +121,20 @@ public class InboundStore {
 
     /** A photo or file a person sent that neither backs a report nor shows a task yet. */
     public record UnusedMedia(String providerMessageId, String mimeType) {
+    }
+
+    /** The picture one message of this person carried, if it carried one. */
+    public Optional<UnusedMedia> findPictureOf(UUID orgId, UUID personId, UUID messageId) {
+        return jdbc.sql("""
+                SELECT provider_message_id, media_mime FROM inbound_message
+                 WHERE id = :id AND org_id = :orgId AND person_id = :personId
+                   AND has_media = TRUE AND LOWER(media_mime) LIKE 'image/%'
+                """)
+                .param("id", messageId)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .query((rs, row) -> new UnusedMedia(rs.getString(1), rs.getString(2)))
+                .optional();
     }
 
     /**

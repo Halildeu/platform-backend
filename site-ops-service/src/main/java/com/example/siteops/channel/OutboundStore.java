@@ -97,6 +97,29 @@ public class OutboundStore {
     }
 
     /**
+     * The message of this person that our latest offer of exactly this
+     * command answered: what the offer was read from.
+     */
+    public Optional<UUID> findMessageBehindOffer(UUID orgId, UUID personId, String replyPrefix) {
+        return jdbc.sql("""
+                SELECT dedupe_key FROM outbound_message
+                 WHERE org_id = :orgId AND person_id = :personId AND channel = :channel
+                   AND reply_prefix = :prefix
+                 ORDER BY created_at DESC, dedupe_key DESC
+                 LIMIT 1
+                """)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .param("channel", InboundStore.CHANNEL)
+                .param("prefix", replyPrefix)
+                .query(String.class)
+                .optional()
+                .map(ANSWER_KEY::matcher)
+                .filter(Matcher::matches)
+                .map(answer -> UUID.fromString(answer.group(1)));
+    }
+
+    /**
      * The question this person was just asked, when an answer may be typed
      * without quoting it: the last thing we sent them, not longer ago than
      * {@code within}, was our answer to their own message, and that answer
