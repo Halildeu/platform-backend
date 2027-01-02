@@ -6,6 +6,8 @@ import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
@@ -92,6 +94,68 @@ public class OutboundStore {
     public Optional<String> findReplyPrefix(UUID orgId, UUID personId, String quotedId) {
         return ofSentMessage("reply_prefix", orgId, personId, quotedId, rs -> rs.getString(1));
     }
+
+    /**
+     * The question this person was just asked, when an answer may be typed
+     * without quoting it: the last thing we sent them, not longer ago than
+     * {@code within}, was our answer to their own message, and that answer
+     * asked exactly one thing. A menu asks many things and a notice answers
+     * somebody else's message; neither is taken up by whatever comes next.
+     */
+    public Optional<String> findOpenQuestion(UUID orgId, UUID personId, Duration within) {
+        Optional<String> last = jdbc.sql("""
+                SELECT dedupe_key FROM outbound_message
+                 WHERE org_id = :orgId AND person_id = :personId AND channel = :channel
+                   AND created_at >= :since
+                   AND NOT EXISTS (SELECT 1 FROM outbound_message later
+                                    WHERE later.org_id = :orgId AND later.person_id = :personId
+                                      AND later.channel = :channel
+                                      AND later.created_at > outbound_message.created_at)
+                 ORDER BY dedupe_key DESC
+                 LIMIT 1
+                """)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .param("channel", InboundStore.CHANNEL)
+                .param("since", OffsetDateTime.now(clock).minus(within))
+                .query(String.class)
+                .optional();
+        if (last.isEmpty()) {
+            return Optional.empty();
+        }
+        Matcher answer = ANSWER_KEY.matcher(last.get());
+        if (!answer.matches()) {
+            return Optional.empty();
+        }
+        UUID answered = UUID.fromString(answer.group(1));
+        boolean theirOwn = jdbc.sql("""
+                SELECT COUNT(*) FROM inbound_message
+                 WHERE id = :id AND org_id = :orgId AND person_id = :personId
+                """)
+                .param("id", answered)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .query(Long.class)
+                .single() == 1;
+        if (!theirOwn) {
+            return Optional.empty();
+        }
+        List<String> asked = jdbc.sql("""
+                SELECT reply_prefix FROM outbound_message
+                 WHERE org_id = :orgId AND person_id = :personId AND channel = :channel
+                   AND dedupe_key LIKE :answer AND reply_prefix IS NOT NULL
+                """)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .param("channel", InboundStore.CHANNEL)
+                .param("answer", "reply:" + answered + ":%")
+                .query(String.class)
+                .list();
+        return asked.size() == 1 ? Optional.of(asked.get(0)) : Optional.empty();
+    }
+
+    /** The key {@link InboundProcessor} gives to each part of an answer to a received message. */
+    private static final Pattern ANSWER_KEY = Pattern.compile("reply:([0-9a-fA-F-]{36}):\\d+");
 
     private interface Column<T> {
         T read(java.sql.ResultSet rs) throws java.sql.SQLException;
