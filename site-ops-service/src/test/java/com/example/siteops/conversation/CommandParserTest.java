@@ -159,6 +159,25 @@ class CommandParserTest {
     }
 
     @ParameterizedTest
+    @CsvSource(delimiter = '|', nullValues = "-", value = {
+            "bağlı iş 12 Murat Kaya: Karot makinesi kiralama | LINKED | 12 | Murat Kaya: Karot makinesi kiralama",
+            "Bağlı iş #7 Zeynep Aksoy, Murat Kaya: Numune | LINKED | 7 | Zeynep Aksoy, Murat Kaya: Numune",
+            "alt iş Murat Kaya: Demir siparişi | LINKED | - | Murat Kaya: Demir siparişi",
+            "bağlı iş 12 | LINKED | 12 | ''", "bağlı iş | LINKED | - | ''",
+            "Bağlı iş gibi düşünebiliriz | NONE | - | Bağlı iş gibi düşünebiliriz",
+            "bağlı iş 12 Murat'a ver | NONE | - | bağlı iş 12 Murat'a ver",
+            "verdiklerim | LIST_GIVEN | - | ''", "Verdiğim işler | LIST_GIVEN | - | ''",
+            "verdiklerim neler acaba | NONE | - | verdiklerim neler acaba"})
+    void aTaskOpenedForAnotherNamesThatTaskAndThenReadsLikeHandingOut(String words, Verb verb, Long refNo,
+            String rest) {
+        Parsed parsed = CommandParser.parse(words);
+
+        assertThat(parsed.verb()).isEqualTo(verb);
+        assertThat(parsed.refNo()).isEqualTo(refNo);
+        assertThat(parsed.rest()).isEqualTo(rest);
+    }
+
+    @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
             "foto ekle şuraya bir şey | NONE", "Fotoğraf eklemeyi özellik olarak ekle | NONE",
             "ek süre 5 cuma | GIVE_TIME", "foto 2 | PICTURES", "ek olarak şunu söyleyeyim | NONE"})

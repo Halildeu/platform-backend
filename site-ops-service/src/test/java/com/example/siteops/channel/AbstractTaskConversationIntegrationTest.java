@@ -203,6 +203,146 @@ abstract class AbstractTaskConversationIntegrationTest {
         org.mockito.Mockito.verify(gateway, org.mockito.Mockito.never()).fetchPicture(any());
     }
 
+    // ---------- the same job for several people, and a task opened for another ----------
+
+    @Test
+    void theSameJobGoesToSeveralPeopleEachWithATaskOfTheirOwn() throws Exception {
+        long before = count("task");
+
+        say(director, "iş ver Murat Kaya, Zeynep Aksoy ve Murat Yıldız: Kalıp sökümü, onay: Zeynep Aksoy");
+
+        List<Task> opened = newest((int) (count("task") - before));
+        assertThat(opened).hasSize(3).allMatch(task -> task.title().equals("Kalıp sökümü")
+                && task.status() == TaskStatus.ASSIGNED && task.assignerId().equals(director.id())
+                && task.closureApproverId().equals(quality.id()));
+        assertThat(opened).extracting(Task::assigneeId)
+                .containsExactly(engineer.id(), quality.id(), foreman.id());
+        long no = opened.get(0).refNo();
+        assertThat(lastTo(director)).isEqualTo("3 iş açıldı: Kalıp sökümü\n*#" + no + "* → Murat Kaya\n*#" + (no + 1)
+                + "* → Zeynep Aksoy\n*#" + (no + 2) + "* → Murat Yıldız\nKapanış onayı: Zeynep Aksoy");
+        assertThat(lastTo(engineer)).startsWith("Yeni iş *#" + no + "*: Kalıp sökümü");
+        assertThat(lastTo(quality)).startsWith("Yeni iş *#" + (no + 1) + "*: Kalıp sökümü");
+        assertThat(lastTo(foreman)).startsWith("Yeni iş *#" + (no + 2) + "*: Kalıp sökümü");
+
+        // Each answers for their own: one accepting says nothing about the others.
+        say(foreman, "kabul yarın");
+        assertThat(reload(opened.get(2)).status()).isEqualTo(TaskStatus.ACCEPTED);
+        assertThat(reload(opened.get(0)).status()).isEqualTo(TaskStatus.ASSIGNED);
+
+        say(director, "verdiklerim");
+        assertThat(lastTo(director)).isEqualTo("Verdiğiniz açık işler (3):\n#" + no + " Kalıp sökümü — Murat Kaya · "
+                + "kabul bekleniyor\n#" + (no + 1) + " Kalıp sökümü — Zeynep Aksoy · kabul bekleniyor\n#" + (no + 2)
+                + " Kalıp sökümü — Murat Yıldız · termin " + DAY.format(tasks.today().plusDays(1)));
+    }
+
+    @Test
+    void nothingIsOpenedUnlessEverybodyNamedIsKnownAndNobodyTwice() throws Exception {
+        long before = count("task");
+
+        say(director, "iş ver Murat Kaya, Ahmet: Kalıp sökümü");
+        assertThat(lastTo(director)).startsWith("*Ahmet*: ");
+        say(director, "iş ver Zeynep, Murat: Kalıp sökümü");
+        assertThat(lastTo(director)).startsWith("*Murat*: ");
+        assertThat(count("task")).isEqualTo(before);
+
+        // The same person named twice gets it once.
+        say(director, "iş ver Zeynep Aksoy, zeynep aksoy: Numune alımı");
+        assertThat(count("task")).isEqualTo(before + 1);
+        assertThat(lastTo(director)).startsWith("*#" + newest(1).get(0).refNo() + "* açıldı → Zeynep Aksoy");
+
+        say(engineer, "verdiklerim");
+        assertThat(lastTo(engineer)).isEqualTo("Verdiğiniz açık iş yok.");
+    }
+
+    @Test
+    void aTaskOpenedForAnotherIsItsOwnTaskAndItsEndIsHeardWhereItBelongs() throws Exception {
+        Task job = accepted("Karot alımı");
+        long no = job.refNo();
+
+        // The holder needs something bought before the job can be done.
+        say(engineer, "bağlı iş " + no + " Murat Yıldız: Karot makinesi kiralama");
+
+        Task linked = newest(1).get(0);
+        long sub = linked.refNo();
+        assertThat(linked.assignerId()).isEqualTo(engineer.id());
+        assertThat(linked.assigneeId()).isEqualTo(foreman.id());
+        assertThat(taskRepository.findParent(ORG, linked.id())).map(Task::id).contains(job.id());
+        assertThat(lastTo(engineer)).isEqualTo("*#" + sub + "* açıldı → Murat Yıldız\nKarot makinesi kiralama\n*#" + no
+                + "* işine bağlı: Karot alımı");
+        assertThat(lastTo(foreman)).startsWith("Yeni iş *#" + sub + "*: Karot makinesi kiralama")
+                .endsWith("Bağlı olduğu iş: *#" + no + "* Karot alımı");
+        // Whoever gave the job hears what was opened for it.
+        assertThat(lastTo(director)).isEqualTo("*#" + no + "* işine bağlı iş açıldı — Murat Kaya\nKarot alımı\n*#"
+                + sub + "* → Murat Yıldız: Karot makinesi kiralama");
+
+        say(engineer, "işlerim");
+        assertThat(lastTo(engineer)).contains("#" + no + " Karot alımı — termin "
+                + DAY.format(tasks.today().plusDays(2)) + " (bağlı açık iş: #" + sub + ")");
+        say(foreman, "işlerim");
+        assertThat(lastTo(foreman)).contains("#" + sub + " Karot makinesi kiralama — kabulünüzü bekliyor (bağlı: #"
+                + no + ")");
+        say(engineer, "verdiklerim");
+        assertThat(lastTo(engineer)).isEqualTo("Verdiğiniz açık işler (1):\n#" + sub
+                + " Karot makinesi kiralama — Murat Yıldız · kabul bekleniyor (bağlı: #" + no + ")");
+
+        // Reporting the job done while that is still open is said, not forbidden.
+        photo(engineer, "yaptım " + no);
+        assertThat(reload(job).status()).isEqualTo(TaskStatus.DONE_REPORTED);
+        assertThat(lastTo(engineer)).endsWith("Dikkat: bu işe bağlı 1 iş hâlâ açık: #" + sub);
+        assertThat(lastTo(director)).endsWith("Dikkat: bu işe bağlı 1 iş hâlâ açık: #" + sub);
+
+        say(foreman, "kabul " + sub + " yarın");
+        photo(foreman, "yaptım " + sub);
+        say(engineer, "onay " + sub);
+
+        assertThat(reload(linked).status()).isEqualTo(TaskStatus.CLOSED);
+        assertThat(lastTo(director)).isEqualTo("*#" + sub + "* kapandı — *#" + no + "* işine bağlıydı.\n"
+                + "Karot makinesi kiralama\nBu işe bağlı açık iş kalmadı.");
+        // What is closed is no longer among what was handed out.
+        say(engineer, "verdiklerim");
+        assertThat(lastTo(engineer)).isEqualTo("Verdiğiniz açık iş yok.");
+    }
+
+    @Test
+    void onlyThePeopleOnAnOpenJobOpenTasksForItAndOnlyOneStepDeep() throws Exception {
+        Task job = accepted("Karot alımı");
+        long no = job.refNo();
+        long before = count("task");
+
+        say(quality, "bağlı iş " + no + " Murat Yıldız: Karot makinesi kiralama");
+        assertThat(lastTo(quality)).isEqualTo("*#" + no + "* Bu işlemi bu işte siz yapamazsınız.");
+        // Somebody it does not belong to is not even asked for the rest.
+        say(quality, "bağlı iş " + no);
+        assertThat(lastTo(quality)).isEqualTo("*#" + no + "* Bu işlemi bu işte siz yapamazsınız.");
+
+        // Without the rest it is asked for, and the answer completes it.
+        say(director, "bağlı iş " + no);
+        assertThat(lastTo(director)).startsWith("Şöyle yazın: *bağlı iş " + no + " Ad Soyad: iş tanımı*");
+        say(director, "Murat Yıldız, Zeynep Aksoy: Numune kabı temini");
+        assertThat(count("task")).isEqualTo(before + 2);
+        List<Task> linked = newest(2);
+        assertThat(linked).allMatch(task -> taskRepository.findParent(ORG, task.id()).isPresent());
+        assertThat(lastTo(director)).isEqualTo("2 iş açıldı: Numune kabı temini\n*#" + linked.get(0).refNo()
+                + "* → Murat Yıldız\n*#" + linked.get(1).refNo() + "* → Zeynep Aksoy\n*#" + no
+                + "* işine bağlı: Karot alımı");
+        // The holder of the job hears it once, with both.
+        assertThat(lastTo(engineer)).isEqualTo("*#" + no + "* işine bağlı iş açıldı — Halil Demir\nKarot alımı\n*#"
+                + linked.get(0).refNo() + "* → Murat Yıldız: Numune kabı temini\n*#" + linked.get(1).refNo()
+                + "* → Zeynep Aksoy: Numune kabı temini");
+
+        long sub = linked.get(0).refNo();
+        say(foreman, "bağlı iş " + sub + " Zeynep Aksoy: Kap etiketi");
+        assertThat(lastTo(foreman)).startsWith("*#" + sub + "* zaten *#" + no + "* işine bağlı; bağlı işe bağlı iş "
+                + "açılamaz.");
+
+        jdbc.sql("UPDATE task SET status = 'CANCELLED' WHERE id = :id").param("id", job.id()).update();
+        say(director, "bağlı iş " + no + " Murat Yıldız: Başka bir şey");
+        assertThat(lastTo(director)).isEqualTo("*#" + no + "* Bu iş şu an bu işleme uygun durumda değil.");
+        say(director, "bağlı iş " + no);
+        assertThat(lastTo(director)).isEqualTo("*#" + no + "* Bu iş şu an bu işleme uygun durumda değil.");
+        assertThat(count("task")).isEqualTo(before + 2);
+    }
+
     @Test
     void whileShowingPicturesIsOffAPictureOnATaskIsToldInWords() throws Exception {
         Task task = accepted("Perde betonu");
@@ -788,6 +928,13 @@ abstract class AbstractTaskConversationIntegrationTest {
     private String lastReason(Task task) {
         return jdbc.sql("SELECT reason_code FROM task_event WHERE task_id = :t ORDER BY created_at DESC, id DESC LIMIT 1")
                 .param("t", task.id()).query(String.class).single();
+    }
+
+    /** The tasks opened last, oldest number first. */
+    private List<Task> newest(int howMany) {
+        List<Long> numbers = jdbc.sql("SELECT ref_no FROM task WHERE org_id = :org ORDER BY ref_no DESC LIMIT :n")
+                .param("org", ORG).param("n", howMany).query(Long.class).list();
+        return numbers.stream().sorted().map(no -> taskRepository.findByRefNo(ORG, no).orElseThrow()).toList();
     }
 
     private Task reload(Task task) {

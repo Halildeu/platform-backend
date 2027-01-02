@@ -301,6 +301,24 @@ abstract class AbstractPictureShowIntegrationTest {
     }
 
     @Test
+    void aJobGivenToSeveralUnderAPictureShowsEachOfThemThatPicture() throws Exception {
+        String photo = photo(director, "iş ver Murat Kaya, Murat Yıldız: Çatlak onarımı");
+
+        long last = jdbc.sql("SELECT MAX(ref_no) FROM task WHERE org_id = :org").param("org", ORG)
+                .query(Long.class).single();
+        assertThat(taskRepository.countGuidePictures(ORG, taskRepository.findByRefNo(ORG, last - 1).orElseThrow().id()))
+                .isEqualTo(1);
+        assertThat(taskRepository.countGuidePictures(ORG, taskRepository.findByRefNo(ORG, last).orElseThrow().id()))
+                .isEqualTo(1);
+        assertThat(jdbc.sql("SELECT body FROM outbound_message WHERE person_id = :p").param("p", director.id())
+                .query(String.class).single()).endsWith("Fotoğraf işlere eklendi.");
+        assertThat(pictureLines(engineer)).containsExactly("picture of " + photo + " in " + chat(director) + "|*#"
+                + (last - 1) + "* açıklama fotoğrafı — Halil Demir");
+        assertThat(pictureLines(foreman)).containsExactly("picture of " + photo + " in " + chat(director) + "|*#"
+                + last + "* açıklama fotoğrafı — Halil Demir");
+    }
+
+    @Test
     void onlyThePeopleOnAnOpenTaskPutPicturesOnItAndOnlyPictures() throws Exception {
         Task task = accepted(null);
         long no = task.refNo();

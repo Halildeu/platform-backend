@@ -343,6 +343,39 @@ abstract class AbstractTaskServiceIntegrationTest {
     }
 
     @Test
+    void aTaskIsOpenedForAnotherOnlyByItsPeopleWhileItIsOpenAndOneStepDeep() {
+        Task job = service.assign(org, TaskKind.TASK, "Karot alımı", null, director.id(), engineer.id(), null);
+
+        Task linked = service.assignLinked(org, job.id(), TaskKind.TASK, "Makine kiralama", engineer.id(),
+                foreman.id(), null);
+
+        assertThat(tasks.findParent(org, linked.id())).map(Task::id).contains(job.id());
+        assertThat(tasks.findParent(org, job.id())).isEmpty();
+        assertThat(tasks.findLinked(org, job.id())).extracting(Task::id).containsExactly(linked.id());
+        long before = jdbc.sql("SELECT COUNT(*) FROM task WHERE org_id = :org").param("org", org)
+                .query(Long.class).single();
+        // Somebody the job does not belong to.
+        assertThatThrownBy(() -> service.assignLinked(org, job.id(), TaskKind.TASK, "Başka", foreman.id(),
+                engineer.id(), null)).isInstanceOf(TaskRuleViolation.class);
+        // One step deep.
+        assertThatThrownBy(() -> service.assignLinked(org, linked.id(), TaskKind.TASK, "Başka", engineer.id(),
+                foreman.id(), null)).isInstanceOf(IllegalArgumentException.class);
+        // Another site's task.
+        assertThatThrownBy(() -> service.assignLinked(UUID.randomUUID(), job.id(), TaskKind.TASK, "Başka",
+                director.id(), engineer.id(), null)).isInstanceOf(TaskNotFoundException.class);
+        // A job that is over.
+        service.apply(org, job.id(), new TaskCommand.Reject(engineer.id(), ReasonCode.NO_TIME));
+        service.apply(org, job.id(), new TaskCommand.Cancel(director.id(), ReasonCode.NO_LONGER_NEEDED));
+        assertThatThrownBy(() -> service.assignLinked(org, job.id(), TaskKind.TASK, "Başka", director.id(),
+                engineer.id(), null)).isInstanceOf(TaskRuleViolation.class);
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM task WHERE org_id = :org").param("org", org)
+                .query(Long.class).single()).isEqualTo(before);
+        // The database itself refuses a task tied to itself.
+        assertThatThrownBy(() -> jdbc.sql("UPDATE task SET parent_id = id WHERE id = :id").param("id", linked.id())
+                .update()).isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
     void grantingMoreTimeCannotShortenTheDate() {
         Task task = service.assign(org, TaskKind.TASK, "Çatı izolasyonu", null,
                 director.id(), foreman.id(), null);

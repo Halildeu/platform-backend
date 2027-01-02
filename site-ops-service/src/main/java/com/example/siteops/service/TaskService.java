@@ -84,6 +84,32 @@ public class TaskService {
     }
 
     /**
+     * Hands out a task for the sake of another one. Anybody that one belongs
+     * to may, while it is open. A task that was itself opened for another
+     * cannot have tasks opened for it: the link is one step deep.
+     */
+    @Transactional
+    public Task assignLinked(
+            UUID orgId, UUID parentId, TaskKind kind, String title,
+            UUID assignerId, UUID assigneeId, UUID closureApproverId) {
+        Task parent = tasks.find(orgId, parentId).orElseThrow(() -> new TaskNotFoundException("task not found"));
+        if (parent.status().isFinal()) {
+            throw new TaskRuleViolation(TaskRuleViolation.Code.WRONG_STATUS, "task is closed");
+        }
+        boolean party = assignerId.equals(parent.assignerId()) || assignerId.equals(parent.assigneeId())
+                || assignerId.equals(parent.closureApproverId()) || assignerId.equals(parent.escalatedFromId());
+        if (!party) {
+            throw new TaskRuleViolation(TaskRuleViolation.Code.NOT_ALLOWED, "not a party to the task");
+        }
+        if (tasks.findParent(orgId, parentId).isPresent()) {
+            throw new IllegalArgumentException("a linked task cannot have linked tasks");
+        }
+        Task task = assign(orgId, kind, title, null, assignerId, assigneeId, closureApproverId);
+        tasks.setParent(task, parent.id());
+        return task;
+    }
+
+    /**
      * Applies a command as given. Handing a task up and reporting it done have
      * their own methods because part of those commands must come from storage,
      * not from the caller: who the superior is, and how much evidence exists.

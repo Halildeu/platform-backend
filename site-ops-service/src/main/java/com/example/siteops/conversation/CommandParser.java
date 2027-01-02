@@ -13,8 +13,8 @@ final class CommandParser {
 
     enum Verb {
         LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, ASK_SUPPORT, DONE, APPROVE, SEND_BACK,
-        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES, ATTACH,
-        MENU, LIST_PEOPLE, ADD_PERSON,
+        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES, ATTACH, LINKED,
+        MENU, LIST_PEOPLE, ADD_PERSON, LIST_GIVEN,
         NEW_REQUEST, LIST_REQUESTS, ASSIGN_REQUEST, DISMISS_REQUEST, NONE
     }
 
@@ -34,6 +34,8 @@ final class CommandParser {
     /** What can be done right now, one message each, answered by replying. */
     private static final Set<String> MENU = Set.of("yardim", "menu", "secenekler", "ne yapabilirim");
     private static final Set<String> LIST_PEOPLE = Set.of("kisiler", "kisi listesi", "rehber");
+    private static final Set<String> LIST_GIVEN = Set.of("verdiklerim", "verdigim isler", "verdigim isleri goster",
+            "atadiklarim", "atadigim isler");
     private static final Set<String> LIST_REQUESTS =
             Set.of("talepler", "acik talepler", "bekleyen talepler", "talep listesi");
     /** Marks an offer that is taken up by saying yes, whatever else the reply might have added. */
@@ -88,7 +90,9 @@ final class CommandParser {
             Map.entry("resim ekle", Verb.ATTACH), Map.entry("foto koy", Verb.ATTACH),
             Map.entry("fotograf koy", Verb.ATTACH), Map.entry("ek foto", Verb.ATTACH),
             Map.entry("ek fotograf", Verb.ATTACH), Map.entry("aciklama foto", Verb.ATTACH),
-            Map.entry("aciklama fotografi", Verb.ATTACH));
+            Map.entry("aciklama fotografi", Verb.ATTACH),
+            Map.entry("bagli is", Verb.LINKED), Map.entry("alt is", Verb.LINKED),
+            Map.entry("bagli gorev", Verb.LINKED));
 
     private CommandParser() {
     }
@@ -112,6 +116,9 @@ final class CommandParser {
         }
         if (LIST_REQUESTS.contains(whole)) {
             return new Parsed(Verb.LIST_REQUESTS, null, "");
+        }
+        if (LIST_GIVEN.contains(whole)) {
+            return new Parsed(Verb.LIST_GIVEN, null, "");
         }
         String[] words = body.strip().split("\\s+");
         String first = fold(words[0]);
@@ -146,6 +153,11 @@ final class CommandParser {
             // ("Fotoğraf eklemeyi …") is not that command.
             return new Parsed(Verb.NONE, null, body.strip());
         }
+        if (verb == Verb.LINKED && !rest.isEmpty() && !rest.contains(":")) {
+            // "bağlı iş 12 Ad Soyad: tanım" — without the colon it is talk about
+            // linked tasks ("bağlı iş gibi düşünebiliriz"), not the command.
+            return new Parsed(Verb.NONE, null, body.strip());
+        }
         return new Parsed(verb, refNo, rest);
     }
 
@@ -165,7 +177,8 @@ final class CommandParser {
         }
         Parsed alone = parse(prefix);
         if (alone.verb() == Verb.LIST_MINE || alone.verb() == Verb.MENU || alone.verb() == Verb.HELP
-                || alone.verb() == Verb.LIST_PEOPLE || alone.verb() == Verb.LIST_REQUESTS) {
+                || alone.verb() == Verb.LIST_PEOPLE || alone.verb() == Verb.LIST_REQUESTS
+                || alone.verb() == Verb.LIST_GIVEN) {
             return alone;
         }
         return parse(prefix.contains("{}") ? prefix.replace("{}", answer) : prefix + " " + answer);

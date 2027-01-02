@@ -248,6 +248,38 @@ public class TaskRepository {
                 .update() == 1;
     }
 
+    /** Says which task this one was opened for. */
+    void setParent(Task child, UUID parentId) {
+        jdbc.sql("UPDATE task SET parent_id = :parentId WHERE org_id = :orgId AND id = :id")
+                .param("parentId", parentId)
+                .param("orgId", child.orgId())
+                .param("id", child.id())
+                .update();
+    }
+
+    /** The task this one was opened for, if any. */
+    public Optional<Task> findParent(UUID orgId, UUID taskId) {
+        return jdbc.sql("SELECT parent_id FROM task WHERE org_id = :orgId AND id = :id AND parent_id IS NOT NULL")
+                .param("orgId", orgId)
+                .param("id", taskId)
+                .query(UUID.class)
+                .optional()
+                .flatMap(parentId -> find(orgId, parentId));
+    }
+
+    /** The tasks opened for this one, oldest number first. */
+    public List<Task> findLinked(UUID orgId, UUID parentId) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                 FROM task
+                WHERE org_id = :orgId AND parent_id = :parentId
+                ORDER BY ref_no
+                """)
+                .param("orgId", orgId)
+                .param("parentId", parentId)
+                .query(TaskRepository::map)
+                .list();
+    }
+
     /** How many pictures were put on the task to show what is to be done. */
     public int countGuidePictures(UUID orgId, UUID taskId) {
         return jdbc.sql("SELECT COUNT(*) FROM task_guide_picture WHERE org_id = :orgId AND task_id = :taskId")
