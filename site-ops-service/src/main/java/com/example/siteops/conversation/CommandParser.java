@@ -3,6 +3,7 @@ package com.example.siteops.conversation;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Reads the fixed command words people type. No guessing: a message either
@@ -38,7 +39,24 @@ final class CommandParser {
     /** Marks an offer that is taken up by saying yes, whatever else the reply might have added. */
     static final String YES_ONLY = "{-}";
     private static final Set<String> AGREES = Set.of("evet", "tamam", "olur", "ilet", "gonder", "ok", "okey",
-            "evet ilet", "evet gonder", "kaydet", "kabul");
+            "evet ilet", "evet gonder", "kaydet", "kabul",
+            "evet evet", "evet lutfen", "evet dogru", "evet tamam", "tamam evet", "evet yap", "yap",
+            "dogru", "aynen", "aynen oyle", "he", "oki", "tamamdir", "olur yap", "tamam yap");
+    /** A thumbs-up or an OK hand, with or without a skin tone, and nothing else. */
+    private static final Pattern YES_SIGN =
+            Pattern.compile("(?:[\\x{1F44D}\\x{1F44C}][\\x{1F3FB}-\\x{1F3FF}]?\\s*)+");
+
+    /** Small talk the line answers in kind instead of treating it as a command it failed to read. */
+    enum Courtesy { THANKS, GREETING }
+
+    private static final Set<String> THANKS = Set.of("tesekkur", "tesekkurler", "tesekkur ederim",
+            "tesekkur ederiz", "cok tesekkur", "cok tesekkurler", "cok tesekkur ederim", "tesekkurler kolay gelsin",
+            "tamam tesekkurler", "tamam tesekkur ederim", "sagol", "sag ol", "sagolun", "sag olun", "cok sagol",
+            "eyvallah", "eline saglik", "elinize saglik", "tsk", "tskler");
+    private static final Set<String> GREETINGS = Set.of("merhaba", "merhabalar", "selam", "selamlar", "slm", "mrb",
+            "gunaydin", "iyi gunler", "iyi aksamlar", "iyi calismalar", "kolay gelsin", "hayirli isler",
+            "hayirli sabahlar", "gunaydin kolay gelsin", "merhaba kolay gelsin", "selam kolay gelsin",
+            "selamun aleykum");
 
     /** Command words after folding; two-word commands are listed with the space. */
     private static final Map<String, Verb> WORDS = Map.ofEntries(
@@ -115,7 +133,13 @@ final class CommandParser {
                 used++;
             }
         }
-        return new Parsed(verb, refNo, restAfter(body.strip(), used));
+        String rest = restAfter(body.strip(), used);
+        if (verb == Verb.PICTURES && refNo == null && !rest.isEmpty()) {
+            // "foto" takes a task number and nothing else: a sentence that merely
+            // begins with the word ("Fotoğraf eklemeyi …") is not that command.
+            return new Parsed(Verb.NONE, null, body.strip());
+        }
+        return new Parsed(verb, refNo, rest);
     }
 
     /**
@@ -143,9 +167,28 @@ final class CommandParser {
     private static final Set<String> DECLINES = Set.of("hayir", "yok", "vazgec", "vazgectim", "istemiyorum",
             "olmaz", "bosver", "gerek yok", "yanlislikla", "yanlis");
 
-    /** Whether an answer simply says yes. */
+    /**
+     * Whether an answer simply says yes. A yes typed in a hurry ("Evett",
+     * "evet.", a thumbs-up) is still a yes; a sentence that only contains the
+     * word is not.
+     */
     static boolean agrees(String body) {
-        return body != null && AGREES.contains(fold(body));
+        if (body == null) {
+            return false;
+        }
+        String folded = fold(body);
+        if (folded.isEmpty()) {
+            return YES_SIGN.matcher(body.strip()).matches();
+        }
+        return AGREES.contains(folded) || AGREES.contains(folded.replaceAll("([a-z])\\1+", "$1"));
+    }
+
+    /** Thanks or a greeting and nothing else. */
+    static java.util.Optional<Courtesy> courtesy(String body) {
+        String folded = fold(body);
+        return THANKS.contains(folded) ? java.util.Optional.of(Courtesy.THANKS)
+                : GREETINGS.contains(folded) ? java.util.Optional.of(Courtesy.GREETING)
+                : java.util.Optional.empty();
     }
 
     /** Whether an answer turns down what was offered instead of taking it up. */

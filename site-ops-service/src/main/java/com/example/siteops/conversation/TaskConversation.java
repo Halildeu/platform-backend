@@ -74,6 +74,12 @@ public class TaskConversation implements ConversationHandler {
             Arrays.stream(TaskStatus.values()).filter(TaskStatus::isOpenForHolder).toList();
 
     static final String NOT_UNDERSTOOD = "Anlayamadım. Neler yapabileceğinizi görmek için *menü* yazın.";
+    static final String THANKED = "Rica ederim, kolay gelsin.";
+    static final String GREETED = "Merhaba, kolay gelsin. Neler yapabileceğinizi görmek için *menü* yazın.";
+    static final String NOTHING_FITS =
+            "Bu komuta uyan bekleyen işiniz yok. *işlerim* yazarak listeyi görebilirsiniz.";
+    /** Fewer words than this after a command word are taken as the command they look like. */
+    private static final int SENTENCE_WORDS = 2;
     static final String NOTHING_DONE = "Tamam, bir işlem yapmadım.";
     static final String REQUESTS_ADMIN_ONLY = "Talepleri yalnız yönetici görür ve atar.";
     private static final String NEW_REQUEST_HINT = "Talebinizi yazın; yöneticiye iletirim. "
@@ -197,7 +203,8 @@ public class TaskConversation implements ConversationHandler {
             return Optional.empty();
         }
         String body = message.body() == null ? "" : message.body().strip();
-        if (body.length() < 2 || body.length() > MAX_READ || CommandParser.parse(body).verb() != Verb.NONE) {
+        if (body.length() < 2 || body.length() > MAX_READ || CommandParser.parse(body).verb() != Verb.NONE
+                || CommandParser.courtesy(body).isPresent()) {
             return Optional.empty();
         }
         boolean quoted = message.replyToProviderId() != null && !message.replyToProviderId().isBlank();
@@ -223,8 +230,21 @@ public class TaskConversation implements ConversationHandler {
             return Optional.empty();
         }
         String body = message.body() == null ? "" : message.body().strip();
-        if (body.length() < 2 || body.length() > MAX_READ || CommandParser.parse(body).verb() != Verb.NONE
-                || CommandParser.declines(body)) {
+        if (body.length() < 2 || body.length() > MAX_READ) {
+            return Optional.empty();
+        }
+        Parsed typed = CommandParser.parse(body);
+        if (typed.verb() != Verb.NONE) {
+            // A sentence that merely begins with a command word ("Kabul ettim ben
+            // onu dün") was taken for that command and fitted nothing.
+            boolean sentence = typed.refNo() == null && typed.rest().split("\\s+").length >= SENTENCE_WORDS;
+            return sentence && results.equals(say(NOTHING_FITS))
+                    ? Optional.of(readingRequest(sender, message, body,
+                            "\nHat bu yazıyı bir komut sandı ama uyan iş bulamadı; büyük olasılıkla komut değil, "
+                                    + "düz bir cümle."))
+                    : Optional.empty();
+        }
+        if (CommandParser.declines(body)) {
             return Optional.empty();
         }
         Optional<String> offered = offeredTo(sender, message).filter(prefix -> !prefix.endsWith(CommandParser.YES_ONLY));
@@ -236,7 +256,10 @@ public class TaskConversation implements ConversationHandler {
         if (!askedAgain && !results.equals(notUnderstood(message.body()))) {
             return Optional.empty();
         }
-        return Optional.of(readingRequest(sender, message, body, offered.get()));
+        String halfDone = offered.get();
+        return Optional.of(readingRequest(sender, message, body,
+                "\nYarım kalan komut (hat devamını sordu, yazanın cevabı işlenemedi): "
+                        + (halfDone.contains("{}") ? halfDone.replace("{}", "…") : halfDone + " …")));
     }
 
     /** What the writer's words would complete: what they quoted, or what they were just asked. */
@@ -246,13 +269,13 @@ public class TaskConversation implements ConversationHandler {
                 : outbound.findOpenQuestion(sender.orgId(), sender.id(), ANSWER_WITHIN);
     }
 
-    private ReadingRequest readingRequest(Person sender, InboundMessage message, String body, String halfDone) {
+    /** {@code note} is what the line itself made of the message before giving up on it, if anything. */
+    private ReadingRequest readingRequest(Person sender, InboundMessage message, String body, String note) {
         UUID org = sender.orgId();
         boolean admin = people.isAdmin(org, sender.id());
         String situation = summary(sender);
-        if (halfDone != null) {
-            situation += "\nYarım kalan komut (hat devamını sordu, yazanın cevabı işlenemedi): "
-                    + (halfDone.contains("{}") ? halfDone.replace("{}", "…") : halfDone + " …");
+        if (note != null) {
+            situation += note;
         }
         String commands = HELP;
         if (admin) {
@@ -318,6 +341,13 @@ public class TaskConversation implements ConversationHandler {
     @Override
     public List<Outgoing> handle(Person sender, InboundMessage message) {
         Parsed typed = CommandParser.parse(message.body());
+        if (typed.verb() == Verb.NONE && !message.hasMedia()) {
+            // Thanks and greetings are answered in kind, never with "did not understand".
+            Optional<CommandParser.Courtesy> courtesy = CommandParser.courtesy(message.body());
+            if (courtesy.isPresent()) {
+                return say(courtesy.get() == CommandParser.Courtesy.THANKS ? THANKED : GREETED);
+            }
+        }
         // What was typed stands on its own when it is a command. Otherwise an
         // answer given by replying to a message that offered or asked for
         // something is read as the rest of what that message started.
@@ -1217,7 +1247,7 @@ public class TaskConversation implements ConversationHandler {
             return new Found(fits.get(0), null);
         }
         if (fits.isEmpty()) {
-            return new Found(null, "Bu komuta uyan bekleyen işiniz yok. *işlerim* yazarak listeyi görebilirsiniz.");
+            return new Found(null, NOTHING_FITS);
         }
         StringBuilder text = new StringBuilder("Hangi iş? Bu mesajı yanıtlayıp numarasını yazın:");
         fits.stream().limit(MAX_LINES).forEach(task ->

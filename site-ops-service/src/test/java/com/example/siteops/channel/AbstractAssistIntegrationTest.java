@@ -93,6 +93,10 @@ abstract class AbstractAssistIntegrationTest {
         jdbc.sql("DELETE FROM inbound_message").update();
         jdbc.sql("DELETE FROM channel_identity").update();
         jdbc.sql("DELETE FROM support_request WHERE org_id = :org").param("org", ORG).update();
+        // What one scenario left waiting on the person named must not answer the next one's command.
+        for (String table : List.of("task_message_evidence", "task_evidence", "task_event", "task")) {
+            jdbc.sql("DELETE FROM " + table + " WHERE org_id = :org").param("org", ORG).update();
+        }
         jdbc.sql("UPDATE person SET active = FALSE").update();
         // The one person the configuration names has to keep the same id between runs.
         if (people.find(ORG, READ_FOR).isEmpty()) {
@@ -336,6 +340,93 @@ abstract class AbstractAssistIntegrationTest {
         // The same words from the person named are read.
         say(director, "talep");
         say(director, "ab");
+        verify(reader, times(1)).read(any());
+    }
+
+    @Test
+    void aYesTypedInAHurryRunsTheCommandAndIsNotRead() throws Exception {
+        // From the line's first day: "Evett" was read again, came back as the same
+        // command, and the writer was asked the same thing three times.
+        reads(new Reading(Reading.Kind.COMMAND, "iş ver Murat Yıldız: Karot kesimi tedariği", null));
+        say(director, "Karot kesimi tedariğini Murat'a ata");
+
+        say(director, "Evett");
+
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+        assertThat(lastTo(director)).doesNotContain("Şunu yapmamı mı istiyorsunuz?");
+        verify(reader, times(1)).read(any());
+    }
+
+    @Test
+    void thanksAndGreetingsAreAnsweredInKindForEverybodyAndNeverRead() throws Exception {
+        say(director, "Teşekkür");
+        assertThat(lastTo(director)).isEqualTo("Rica ederim, kolay gelsin.");
+
+        say(foreman, "Günaydın");
+        assertThat(lastTo(foreman)).isEqualTo("Merhaba, kolay gelsin. Neler yapabileceğinizi görmek için *menü* yazın.");
+
+        verify(reader, never()).read(any());
+        assertThat(count("support_request")).isZero();
+    }
+
+    @Test
+    void aSentenceThatOnlyBeginsWithACommandWordIsReadBeforeItIsRefused() throws Exception {
+        reads(new Reading(Reading.Kind.ASK, null, "Hangi işi kabul ettiğinizi yazar mısınız?"));
+
+        say(director, "Kabul ettim ben onu zaten dün");
+
+        assertThat(lastTo(director)).isEqualTo("Hangi işi kabul ettiğinizi yazar mısınız?");
+        ArgumentCaptor<ReadingRequest> asked = ArgumentCaptor.forClass(ReadingRequest.class);
+        verify(reader, times(1)).read(asked.capture());
+        assertThat(asked.getValue().message()).isEqualTo("Kabul ettim ben onu zaten dün");
+        assertThat(asked.getValue().situation()).contains("Hat bu yazıyı bir komut sandı");
+    }
+
+    @Test
+    void whenTheReaderHasNothingForSuchASentenceTheRefusalStands() throws Exception {
+        when(reader.read(any())).thenReturn(Optional.empty());
+
+        say(director, "Kabul ettim ben onu zaten dün");
+
+        assertThat(lastTo(director)).startsWith("Bu komuta uyan bekleyen işiniz yok.");
+        verify(reader, times(1)).read(any());
+    }
+
+    @Test
+    void aCommandThatFitsNothingIsNotReadWhenItIsJustTheCommand() throws Exception {
+        say(director, "kabul");
+        assertThat(lastTo(director)).startsWith("Bu komuta uyan bekleyen işiniz yok.");
+        say(director, "kabul yarın");
+        assertThat(lastTo(director)).startsWith("Bu komuta uyan bekleyen işiniz yok.");
+        // Nor is the same sentence from somebody the configuration does not name.
+        say(foreman, "Kabul ettim ben onu zaten dün");
+        assertThat(lastTo(foreman)).startsWith("Bu komuta uyan bekleyen işiniz yok.");
+
+        verify(reader, never()).read(any());
+    }
+
+    @Test
+    void aCommandThatWorkedIsNeverHeldBackForAReader() throws Exception {
+        say(director, "iş ver Halil Demir: Kalıp kontrolü");
+        long open = count("task");
+
+        say(director, "kabul yarın sabah erkenden");
+
+        assertThat(count("task")).isEqualTo(open);
+        assertThat(lastTo(director)).doesNotStartWith("Bu komuta uyan");
+        verify(reader, never()).read(any());
+    }
+
+    @Test
+    void aSentenceAboutPicturesIsReadInsteadOfShowingSomeTasksPictures() throws Exception {
+        reads(new Reading(Reading.Kind.COMMAND, "talep İşe açıklama fotoğrafı eklenebilsin", null));
+
+        say(director, "Fotoğraf eklemeyi özellik olarak ekle");
+
+        assertThat(lastTo(director)).startsWith("Şunu yapmamı mı istiyorsunuz?\n*talep İşe açıklama fotoğrafı");
+        // Somebody not named is told it was not understood, not that no task fits.
+        say(foreman, "Fotoğraf eklemeyi özellik olarak ekle");
+        assertThat(lastTo(foreman)).startsWith("Anlayamadım.");
         verify(reader, times(1)).read(any());
     }
 

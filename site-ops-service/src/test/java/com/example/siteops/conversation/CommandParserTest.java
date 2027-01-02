@@ -95,4 +95,54 @@ class CommandParserTest {
         assertThat(CommandParser.parse(null).verb()).isEqualTo(Verb.NONE);
         assertThat(CommandParser.parse("   ").verb()).isEqualTo(Verb.NONE);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"evet", "Evet", "EVET!", "evet.", "Evett", "eveet", "evet evet", "Evet lütfen",
+            "tamam", "Tamamdır", "olur", "aynen", "doğru", "ok", "okk", "\uD83D\uDC4D", "\uD83D\uDC4D\uD83C\uDFFD",
+            "\uD83D\uDC4C"})
+    void aYesTypedInAHurryIsStillAYes(String answer) {
+        assertThat(CommandParser.agrees(answer)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Kaç kere evet diyeceğim", "evet ama yarın olsun", "evde", "eve", "hayır", "tamamlandı",
+            "olmaz", "\uD83D\uDC4E", "\uD83D\uDC4D ama Murat'a", "", "  ", "?"})
+    void aSentenceThatOnlyContainsYesIsNotAYes(String answer) {
+        assertThat(CommandParser.agrees(answer)).isFalse();
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "Teşekkür | THANKS", "teşekkürler! | THANKS", "Çok teşekkür ederim | THANKS", "sağ ol | THANKS",
+            "Sağolun | THANKS", "eyvallah | THANKS", "Günaydın | GREETING", "Merhaba | GREETING",
+            "selam | GREETING", "Kolay gelsin | GREETING", "iyi akşamlar | GREETING"})
+    void thanksAndGreetingsAreKnownForWhatTheyAre(String words, CommandParser.Courtesy expected) {
+        assertThat(CommandParser.courtesy(words)).contains(expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"teşekkür ederim ama iş bitmedi", "merhaba işlerim neler", "günaydın Murat nerede",
+            "selamet", "işlerim", ""})
+    void anythingMoreThanACourtesyIsNotOne(String words) {
+        assertThat(CommandParser.courtesy(words)).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Fotoğraf eklemeyi özellik olarak ekle", "foto son işin", "resim gönderdim az önce"})
+    void aSentenceThatBeginsWithTheWordForPicturesIsNotThatCommand(String words) {
+        Parsed parsed = CommandParser.parse(words);
+
+        assertThat(parsed.verb()).isEqualTo(Verb.NONE);
+        assertThat(parsed.rest()).isEqualTo(words);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', nullValues = "-", value = {
+            "foto | -", "Fotoğraf 12 | 12", "foto #3 | 3", "resimler | -", "foto 3 numaralı iş | 3"})
+    void theCommandForPicturesStillTakesItsNumber(String words, Long refNo) {
+        Parsed parsed = CommandParser.parse(words);
+
+        assertThat(parsed.verb()).isEqualTo(Verb.PICTURES);
+        assertThat(parsed.refNo()).isEqualTo(refNo);
+    }
 }
