@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -83,6 +84,22 @@ public class TaskConversation implements ConversationHandler {
     private static final int MAX_OFFERED = 160;
     private static final int MIN_OFFERED = 12;
     /** How many undecided requests one number outside the directory may have at a time. */
+    /** Commands that only look something up: a reader's reading of these runs without asking. */
+    private static final Set<Verb> LOOKS_UP = Set.of(Verb.LIST_MINE, Verb.HELP, Verb.MENU, Verb.LIST_PEOPLE,
+            Verb.LIST_REQUESTS, Verb.PICTURES);
+    private static final int MAX_READ = 600;
+    private static final int MAX_READ_ANSWER = 700;
+    /** A proposed command has to fit, with the yes-only mark, where offers are kept. */
+    private static final int MAX_PROPOSED = 190;
+    private static final Duration READ_BACK = Duration.ofMinutes(30);
+    private static final int READ_BACK_LINES = 8;
+    private static final String ADMIN_HELP = """
+
+            Yalnız yönetici:
+            *talepler* — karar bekleyen talepler
+            *talep ata 5 Ad Soyad, yarın* — talebi o kişiye, o terminle iş olarak verir
+            *talep kapat 5* — talebi iş açmadan kapatır
+            *kişi ekle Ad Soyad, 0532 123 45 67* — listeye kişi ekler""";
     /** How long a question stays open to an answer typed without quoting it. */
     private static final Duration ANSWER_WITHIN = Duration.ofMinutes(10);
     private static final int MAX_OPEN_PER_STRANGER = 3;
@@ -129,6 +146,8 @@ public class TaskConversation implements ConversationHandler {
     private final int picturesPerNotice;
     private final RequestStore requests;
     private final boolean acceptUnregistered;
+    /** The people whose unrecognised words go to a reader; nobody unless named. */
+    private final Set<UUID> readFor;
 
     public TaskConversation(TaskRepository tasks, TaskService taskService, PersonDirectory people,
             InboundStore inbound, OutboundStore outbound, Clock clock,
@@ -136,7 +155,10 @@ public class TaskConversation implements ConversationHandler {
             @Value("${site-ops.pictures.show-enabled:false}") boolean showPictures,
             @Value("${site-ops.pictures.per-notice:4}") int picturesPerNotice,
             RequestStore requests,
-            @Value("${site-ops.requests.accept-unregistered:false}") boolean acceptUnregistered) {
+            @Value("${site-ops.requests.accept-unregistered:false}") boolean acceptUnregistered,
+            @Value("${site-ops.assist.enabled:false}") boolean assistEnabled,
+            @Value("${site-ops.assist.persons:}") String assistPersons) {
+        this.readFor = assistEnabled ? personIds(assistPersons) : Set.of();
         this.requests = requests;
         this.acceptUnregistered = acceptUnregistered;
         this.showPictures = showPictures;
@@ -151,6 +173,95 @@ public class TaskConversation implements ConversationHandler {
         // answered and marked handled in the surrounding transaction.
         this.nested = new TransactionTemplate(transactionManager);
         this.nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+    }
+
+    private static Set<UUID> personIds(String list) {
+        if (list == null || list.isBlank()) {
+            return Set.of();
+        }
+        return java.util.Arrays.stream(list.split(",")).map(String::strip).filter(id -> !id.isEmpty())
+                .map(UUID::fromString).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    // ---------- words that are no command, read by a reader ----------
+
+    /**
+     * Only words the line itself can make nothing of go to a reader: text
+     * from somebody named in the configuration, that is no command and is
+     * not the answer to something just asked. A "no, rather …" under an
+     * offer is read too, so the offer can be put right in plain words.
+     */
+    @Override
+    public Optional<ReadingRequest> wantsReading(Person sender, InboundMessage message) {
+        if (!readFor.contains(sender.id()) || message.hasMedia()) {
+            return Optional.empty();
+        }
+        String body = message.body() == null ? "" : message.body().strip();
+        if (body.length() < 2 || body.length() > MAX_READ || CommandParser.parse(body).verb() != Verb.NONE) {
+            return Optional.empty();
+        }
+        boolean quoted = message.replyToProviderId() != null && !message.replyToProviderId().isBlank();
+        Optional<String> offered = quoted
+                ? outbound.findReplyPrefix(sender.orgId(), sender.id(), message.replyToProviderId())
+                : outbound.findOpenQuestion(sender.orgId(), sender.id(), ANSWER_WITHIN);
+        if (offered.isPresent() && !(offered.get().endsWith(CommandParser.YES_ONLY)
+                && !CommandParser.agrees(body) && !CommandParser.declines(body))) {
+            return Optional.empty();
+        }
+        UUID org = sender.orgId();
+        boolean admin = people.isAdmin(org, sender.id());
+        String situation = summary(sender);
+        String commands = HELP;
+        if (admin) {
+            List<SupportRequest> open = requests.findOpen(org);
+            situation += open.isEmpty() ? "\nBekleyen talep yok." : "\n" + requestList("Bekleyen talepler:", open);
+            commands += ADMIN_HELP;
+        }
+        Instant since = clock.instant().minus(READ_BACK);
+        List<InboundStore.Said> said = new ArrayList<>(inbound.recentFrom(org, sender.id(), since, message.id(),
+                READ_BACK_LINES));
+        said.addAll(outbound.recentTo(org, sender.id(), since, READ_BACK_LINES));
+        said.sort(java.util.Comparator.comparing(InboundStore.Said::at));
+        List<String> recent = said.stream().skip(Math.max(0, said.size() - READ_BACK_LINES))
+                .map(line -> (line.byPerson() ? "Kişi: " : "Hat: ") + shorten(line.body(), 300)).toList();
+        return Optional.of(new ReadingRequest(sender.fullName(), admin, taskService.today(), situation,
+                people.listActive(org).stream().map(Person::fullName).toList(), commands, recent, body));
+    }
+
+    /**
+     * What a reader made of the words never runs by its own weight. Looking
+     * something up runs at once, exactly as if the writer had typed it; any
+     * command that changes something is put to the writer first and runs on
+     * their yes, under their own rights. A question goes back as it is.
+     */
+    @Override
+    public List<Outgoing> handleRead(Person sender, InboundMessage message, Reading reading) {
+        if (reading.kind() == Reading.Kind.ASK) {
+            String text = reading.text() == null ? "" : reading.text().replaceAll("\\p{Cntrl}+", " ").strip();
+            return text.isEmpty() ? handle(sender, message) : say(shorten(text, MAX_READ_ANSWER));
+        }
+        if (reading.kind() != Reading.Kind.COMMAND || reading.command() == null) {
+            return handle(sender, message);
+        }
+        String command = reading.command().replaceAll("\\s+", " ").strip();
+        if (command.isEmpty() || command.length() > MAX_PROPOSED || command.contains("{") || command.contains("}")) {
+            return handle(sender, message);
+        }
+        Verb verb = CommandParser.parse(command).verb();
+        if (verb == Verb.NONE) {
+            return handle(sender, message);
+        }
+        if (LOOKS_UP.contains(verb)) {
+            return handle(sender, new InboundMessage(message.id(), message.providerMessageId(), message.chatId(),
+                    command, null, null, message.replyToProviderId(), false, message.attempts()));
+        }
+        return ask("Şunu yapmamı mı istiyorsunuz?\n*" + command.replace("*", "") + "*\n"
+                + "Doğruysa *evet* yazın; değilse ne istediğinizi yazın.", command + " " + CommandParser.YES_ONLY);
+    }
+
+    private static String shorten(String text, int max) {
+        String line = text == null ? "" : text.replaceAll("\\s+", " ").strip();
+        return line.length() > max ? line.substring(0, max) + "…" : line;
     }
 
     @Override

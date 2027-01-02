@@ -15,6 +15,20 @@ public interface ConversationHandler {
     /** A message from somebody in the directory. */
     List<Outgoing> handle(Person sender, InboundMessage message);
 
+    /**
+     * Whether these words should be read by a reader before they are answered,
+     * and what the reader is given. Changes nothing and may run outside a
+     * transaction.
+     */
+    default Optional<ReadingRequest> wantsReading(Person sender, InboundMessage message) {
+        return Optional.empty();
+    }
+
+    /** As {@link #handle}, with what a reader made of the words. */
+    default List<Outgoing> handleRead(Person sender, InboundMessage message, Reading reading) {
+        return handle(sender, message);
+    }
+
     /** Whether anything is done with what numbers outside the directory write. */
     default boolean acceptsStrangers() {
         return false;

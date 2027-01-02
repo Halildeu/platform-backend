@@ -1,5 +1,8 @@
 package com.example.siteops.channel;
 
+import com.example.siteops.conversation.MessageReader;
+import com.example.siteops.conversation.Reading;
+import com.example.siteops.conversation.ReadingRequest;
 import com.example.siteops.conversation.ConversationHandler;
 import com.example.siteops.conversation.Outgoing;
 import com.example.siteops.service.Person;
@@ -29,11 +32,13 @@ public class InboundProcessor {
     private final ConversationHandler conversation;
     private final WahaProperties properties;
     private final MessagingGateway gateway;
+    private final MessageReader reader;
     private final TransactionTemplate transaction;
 
     public InboundProcessor(InboundStore inbound, OutboundStore outbound, SenderResolver senders,
             ConversationHandler conversation, WahaProperties properties, MessagingGateway gateway,
-            PlatformTransactionManager transactionManager) {
+            MessageReader reader, PlatformTransactionManager transactionManager) {
+        this.reader = reader;
         this.properties = properties;
         this.gateway = gateway;
         this.inbound = inbound;
@@ -94,6 +99,16 @@ public class InboundProcessor {
         });
     }
 
+    /** A reader that fails is a reader that said nothing. */
+    private Optional<Reading> read(ReadingRequest request) {
+        try {
+            return reader.read(request);
+        } catch (RuntimeException e) {
+            log.warn("reading failed: {}", e.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
     private void handle(InboundMessage message) {
         // May call the provider, so it stays outside the database transaction.
         Optional<Person> sender = senders.resolve(message.chatId());
@@ -102,8 +117,11 @@ public class InboundProcessor {
             return;
         }
         Person person = sender.get();
+        // Takes seconds and leaves the service, so it too stays outside the transaction.
+        Optional<Reading> reading = conversation.wantsReading(person, message).flatMap(this::read);
         transaction.executeWithoutResult(status -> {
-            List<Outgoing> results = conversation.handle(person, message);
+            List<Outgoing> results = reading.map(read -> conversation.handleRead(person, message, read))
+                    .orElseGet(() -> conversation.handle(person, message));
             for (int part = 0; part < results.size(); part++) {
                 Outgoing result = results.get(part);
                 String key = result.dedupeKey() != null ? result.dedupeKey() : "reply:" + message.id() + ":" + part;

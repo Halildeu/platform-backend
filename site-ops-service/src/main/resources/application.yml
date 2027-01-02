@@ -44,6 +44,17 @@ site-ops:
     # default: turning it on keeps what such a number writes (as a request an
     # admin decides on) together with the number. Nothing is ever sent to it.
     accept-unregistered: ${SITE_OPS_REQUESTS_ACCEPT_UNREGISTERED:false}
+  assist:
+    # Sending words the line cannot make sense of to a reader (a language
+    # model) that says what the writer wants. Off by default: turning it on
+    # sends those words, the writer's name, what is waiting on them and the
+    # names in the directory out of the service. Only for the people named in
+    # `persons` (their ids, comma separated); nobody when it is empty.
+    enabled: ${SITE_OPS_ASSIST_ENABLED:false}
+    base-url: ${SITE_OPS_ASSIST_BASE_URL:}
+    token: ${SITE_OPS_ASSIST_TOKEN:}
+    persons: ${SITE_OPS_ASSIST_PERSONS:}
+    timeout: ${SITE_OPS_ASSIST_TIMEOUT:45s}
   pictures:
     # Showing a report's pictures to the people who decide on it. Off by
     # default: turning it on makes the gateway download those pictures (only

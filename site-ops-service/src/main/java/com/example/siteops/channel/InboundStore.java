@@ -145,6 +145,30 @@ public class InboundStore {
                 .list();
     }
 
+    /** Something written on the line, and when. */
+    public record Said(Instant at, boolean byPerson, String body) {
+    }
+
+    /** What this person wrote lately, newest first, leaving out one message. */
+    public List<Said> recentFrom(UUID orgId, UUID personId, Instant since, UUID except, int limit) {
+        return jdbc.sql("""
+                SELECT received_at, body FROM inbound_message
+                 WHERE org_id = :orgId AND person_id = :personId AND channel = :channel
+                   AND received_at >= :since AND id <> :except
+                   AND body IS NOT NULL AND body <> ''
+                 ORDER BY received_at DESC
+                 LIMIT :limit
+                """)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .param("channel", CHANNEL)
+                .param("since", OffsetDateTime.ofInstant(since, ZoneOffset.UTC))
+                .param("except", except)
+                .param("limit", limit)
+                .query((rs, row) -> new Said(rs.getTimestamp(1).toInstant(), true, rs.getString(2)))
+                .list();
+    }
+
     /** Records a failed try and schedules the next one, doubling the wait each time. */
     public void recordFailure(InboundMessage message, String error) {
         int attempts = message.attempts() + 1;
