@@ -334,7 +334,66 @@ abstract class AbstractRequestDeskIntegrationTest {
         assertThat(onlyTask().assigneeId()).isEqualTo(foreman.id());
     }
 
+    // ---------- how a task ends ----------
+
+    @Test
+    void theDeskHearsHowATaskEndsThatItHadNoPartIn() throws Exception {
+        say(engineer, "iş ver Murat Yıldız: Korkuluk montajı");
+        Task task = onlyTask();
+        say(foreman, "kabul yarın");
+        photo(foreman, "yaptım");
+        assertThat(allTo(director)).isEmpty();
+
+        say(engineer, "onay");
+
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.CLOSED);
+        assertThat(allTo(director)).containsExactly("*#" + task.refNo() + "* kapandı — Korkuluk montajı\n"
+                + "Yapan: Murat Yıldız · Onaylayan: Murat Kaya · 1 fotoğraf");
+        // Somebody who is no admin and had no part in it hears nothing.
+        assertThat(allTo(quality)).isEmpty();
+    }
+
+    @Test
+    void anAdminWhoClosedItOrWasToldAlreadyHearsItOnce() throws Exception {
+        // The admin approves: the answer is all there is.
+        say(director, "iş ver Murat Yıldız: Kalıp sökümü");
+        Task own = onlyTask();
+        say(foreman, "kabul yarın");
+        photo(foreman, "yaptım");
+        say(director, "onay");
+        assertThat(reload(own).status()).isEqualTo(TaskStatus.CLOSED);
+        assertThat(aboutClosing(director)).containsExactly("*#" + own.refNo() + "* kapandı.");
+
+        // The admin handed it out and somebody else closes it: one word, as for any assigner.
+        jdbc.sql("DELETE FROM outbound_message").update();
+        say(director, "iş ver Murat Yıldız: Beton kürü, onay: Zeynep Aksoy");
+        say(foreman, "kabul yarın");
+        photo(foreman, "yaptım");
+        say(director, "onay");
+        say(quality, "onay");
+        assertThat(aboutClosing(director)).hasSize(1);
+        assertThat(aboutClosing(director).get(0)).contains("onaylandı ve kapandı — Zeynep Aksoy");
+    }
+
+    @Test
+    void somebodyWhoLeftIsNotToldEvenAsAnAdmin() throws Exception {
+        people.setAdmin(ORG, quality.id(), true);
+        jdbc.sql("UPDATE person SET active = FALSE WHERE id = :id").param("id", quality.id()).update();
+        say(engineer, "iş ver Murat Yıldız: Korkuluk montajı");
+        say(foreman, "kabul yarın");
+        photo(foreman, "yaptım");
+
+        say(engineer, "onay");
+
+        assertThat(allTo(quality)).isEmpty();
+        assertThat(aboutClosing(director)).hasSize(1);
+    }
+
     // ---------- helpers ----------
+
+    private List<String> aboutClosing(Person person) {
+        return allTo(person).stream().filter(text -> text.contains("kapandı")).toList();
+    }
 
     private SupportRequest onlyOpen() {
         List<SupportRequest> open = requests.findOpen(ORG);

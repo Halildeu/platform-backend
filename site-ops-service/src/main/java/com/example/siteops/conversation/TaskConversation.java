@@ -852,6 +852,10 @@ public class TaskConversation implements ConversationHandler {
                                     && !request.requesterPersonId().equals(task.assignerId()))
                             .ifPresent(request -> tellPerson(out, sender, request.requesterPersonId(),
                                     "Talebiniz *T" + request.refNo() + "* tamamlandı.\n" + task.title()));
+                    tellAdmins(out, sender, task, "*#" + no + "* kapandı — " + task.title()
+                            + "\nYapan: " + name(org, task.assigneeId())
+                            + " · Onaylayan: " + sender.fullName()
+                            + " · " + tasks.countEvidence(org, task.id()) + " fotoğraf");
                 } else {
                     String approver = name(org, task.closureApproverId());
                     out.add(Outgoing.reply("*#" + no + "* kontrol onayı verildi. Kapanış onayı için "
@@ -1126,6 +1130,20 @@ public class TaskConversation implements ConversationHandler {
         }
         people.find(sender.orgId(), personId).filter(Person::active)
                 .ifPresent(person -> out.add(Outgoing.to(person, text, task.id())));
+    }
+
+    /**
+     * Word to every admin who has not heard it in this answer already: the desk sees how
+     * each task ends, also the ones it neither handed out nor approved.
+     */
+    private void tellAdmins(List<Outgoing> out, Person sender, Task task, String text) {
+        for (Person admin : people.listAdmins(sender.orgId())) {
+            boolean told = admin.id().equals(sender.id()) || out.stream()
+                    .anyMatch(sent -> sent.to() != null && sent.to().id().equals(admin.id()));
+            if (!told) {
+                out.add(Outgoing.to(admin, text, task.id()));
+            }
+        }
     }
 
     /**
