@@ -334,6 +334,95 @@ abstract class AbstractRequestDeskIntegrationTest {
         assertThat(onlyTask().assigneeId()).isEqualTo(foreman.id());
     }
 
+    // ---------- answering without quoting ----------
+
+    @Test
+    void anAnswerTypedWithoutQuotingCompletesWhatWasJustAsked() throws Exception {
+        say(director, "Talep 6 lık demir alınacak");
+        long no = onlyOpen().refNo();
+
+        say(director, "Murat Yıldız");
+        assertThat(lastTo(director)).startsWith("*T" + no + "* için termin de yazın");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+
+        say(director, "2 gün");
+
+        Task task = onlyTask();
+        assertThat(task.assigneeId()).isEqualTo(foreman.id());
+        assertThat(task.dueDate()).isEqualTo(tasks.today().plusDays(2));
+        assertThat(requests.findByRefNo(ORG, no).orElseThrow().status()).isEqualTo(SupportRequest.Status.ASSIGNED);
+    }
+
+    @Test
+    void noTypedUnderAQuestionDoesNothing() throws Exception {
+        say(director, "talep Vinç arızalı");
+
+        say(director, "Hayır");
+
+        assertThat(lastTo(director)).isEqualTo("Tamam, bir işlem yapmadım.");
+        assertThat(onlyOpen().status()).isEqualTo(SupportRequest.Status.OPEN);
+    }
+
+    @Test
+    void aMenuIsNotAQuestionThatTheNextWordsAnswer() throws Exception {
+        say(engineer, "talep Vinç arızalı");
+        say(director, "menü");
+
+        say(director, "Murat Yıldız, yarın");
+
+        assertThat(lastTo(director)).startsWith("Anlayamadım.");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+    }
+
+    @Test
+    void aNoticeAboutSomebodyElsesMessageNeedsToBeQuoted() throws Exception {
+        say(engineer, "talep Vinç arızalı");
+        assertThat(lastTo(director)).startsWith("Yeni talep");
+
+        say(director, "Murat Yıldız, yarın");
+
+        assertThat(lastTo(director)).startsWith("Anlayamadım.");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+    }
+
+    @Test
+    void aQuestionIsOpenOnlyWhileItIsTheLastWordAndFresh() throws Exception {
+        // Something else reached the admin since: the question has to be quoted.
+        say(engineer, "iş ver Murat Yıldız: Korkuluk montajı");
+        say(foreman, "kabul yarın");
+        photo(foreman, "yaptım");
+        say(director, "talep Vinç arızalı");
+        say(engineer, "onay");
+        assertThat(lastTo(director)).contains("kapandı — Korkuluk montajı");
+        say(director, "Murat Yıldız, yarın");
+        assertThat(lastTo(director)).startsWith("Anlayamadım.");
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+
+        // Asked too long ago.
+        jdbc.sql("DELETE FROM outbound_message").update();
+        say(director, "talep ata");
+        assertThat(lastTo(director)).contains("kime verilecek?");
+        jdbc.sql("UPDATE outbound_message SET created_at = :then")
+                .param("then", java.time.OffsetDateTime.now().minusMinutes(11)).update();
+        say(director, "Murat Yıldız, yarın");
+        assertThat(lastTo(director)).startsWith("Anlayamadım.");
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+    }
+
+    @Test
+    void aVoiceNoteIsNeverTheAnswer() throws Exception {
+        say(director, "talep Vinç arızalı");
+        ObjectNode event = envelope(next(), director.phone() + "@c.us", "");
+        ObjectNode payload = (ObjectNode) event.get("payload");
+        payload.put("hasMedia", true);
+        payload.putObject("media").putNull("url").put("mimetype", "audio/ogg; codecs=opus");
+        deliver(event);
+        processor.runOnce();
+
+        assertThat(lastTo(director)).startsWith("Sesli mesajları henüz okuyamıyorum");
+        assertThat(onlyOpen().status()).isEqualTo(SupportRequest.Status.OPEN);
+    }
+
     // ---------- how a task ends ----------
 
     @Test

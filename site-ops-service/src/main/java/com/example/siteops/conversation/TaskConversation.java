@@ -83,6 +83,8 @@ public class TaskConversation implements ConversationHandler {
     private static final int MAX_OFFERED = 160;
     private static final int MIN_OFFERED = 12;
     /** How many undecided requests one number outside the directory may have at a time. */
+    /** How long a question stays open to an answer typed without quoting it. */
+    private static final Duration ANSWER_WITHIN = Duration.ofMinutes(10);
     private static final int MAX_OPEN_PER_STRANGER = 3;
     /** Messages a stranger sends within this long are one request, not several. */
     private static final Duration SAME_REQUEST = Duration.ofMinutes(30);
@@ -157,8 +159,13 @@ public class TaskConversation implements ConversationHandler {
         // What was typed stands on its own when it is a command. Otherwise an
         // answer given by replying to a message that offered or asked for
         // something is read as the rest of what that message started.
+        // People also just type the answer to what they were asked a moment
+        // ago, without quoting it; a voice note is never such an answer.
+        boolean quoted = message.replyToProviderId() != null && !message.replyToProviderId().isBlank();
         Optional<String> offered = typed.verb() != Verb.NONE ? Optional.empty()
-                : outbound.findReplyPrefix(sender.orgId(), sender.id(), message.replyToProviderId());
+                : quoted ? outbound.findReplyPrefix(sender.orgId(), sender.id(), message.replyToProviderId())
+                : message.hasMedia() && isVoice(message.mediaMime()) ? Optional.empty()
+                : outbound.findOpenQuestion(sender.orgId(), sender.id(), ANSWER_WITHIN);
         if (offered.isPresent() && CommandParser.declines(message.body())) {
             // "No" under an offer is never the offer itself.
             return say(NOTHING_DONE);
