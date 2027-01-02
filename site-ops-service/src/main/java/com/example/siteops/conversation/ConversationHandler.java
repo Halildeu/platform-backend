@@ -24,6 +24,16 @@ public interface ConversationHandler {
         return Optional.empty();
     }
 
+    /**
+     * Whether {@code results}, which {@link #handle} just returned for this
+     * message, only ask the writer again for what their words were meant to
+     * answer. If so, and the words should be read, this is what the reader is
+     * given; the caller then throws {@code results} away, unsent.
+     */
+    default Optional<ReadingRequest> stalledOn(Person sender, InboundMessage message, List<Outgoing> results) {
+        return Optional.empty();
+    }
+
     /** As {@link #handle}, with what a reader made of the words. */
     default List<Outgoing> handleRead(Person sender, InboundMessage message, Reading reading) {
         return handle(sender, message);
