@@ -366,7 +366,8 @@ abstract class AbstractAssistIntegrationTest {
         assertThat(lastTo(foreman)).isEqualTo("Merhaba, kolay gelsin. Neler yapabileceğinizi görmek için *menü* yazın.");
 
         verify(reader, never()).read(any());
-        assertThat(count("support_request")).isZero();
+        // Counted for this suite's own site: the suites share one database.
+        assertThat(count("support_request WHERE org_id = '" + ORG + "'")).isZero();
     }
 
     @Test

@@ -86,10 +86,17 @@ public class InboundProcessor {
             List<Outgoing> results = conversation.handleStranger(properties.orgId(), message, phone);
             for (int part = 0; part < results.size(); part++) {
                 Outgoing result = results.get(part);
+                String key = result.dedupeKey() != null ? result.dedupeKey() : "reply:" + message.id() + ":" + part;
+                if (result.chat() != null) {
+                    // Word to the number itself, quoting what it wrote when it is the answer to that.
+                    outbound.enqueue(properties.orgId(), null, result.chat(), result.text(),
+                            result.chat().equals(message.chatId()) ? message.providerMessageId() : null,
+                            key, null, null, null);
+                    continue;
+                }
                 if (result.to() == null) {
                     continue;
                 }
-                String key = result.dedupeKey() != null ? result.dedupeKey() : "reply:" + message.id() + ":" + part;
                 outbound.enqueue(result.to().orgId(), result.to().id(), directChat(result.to()),
                         result.text(), null, key, result.taskId(), result.picture(), result.replyPrefix());
             }
@@ -148,7 +155,10 @@ public class InboundProcessor {
         for (int part = 0; part < results.size(); part++) {
             Outgoing result = results.get(part);
             String key = result.dedupeKey() != null ? result.dedupeKey() : "reply:" + message.id() + ":" + part;
-            if (result.to() == null) {
+            if (result.chat() != null) {
+                // Word to a number outside the directory about the request it left.
+                outbound.enqueue(person.orgId(), null, result.chat(), result.text(), null, key, null, null, null);
+            } else if (result.to() == null) {
                 // The answer goes back on the chat the message came from, quoting it.
                 outbound.enqueue(person.orgId(), person.id(), message.chatId(), result.text(),
                         message.providerMessageId(), key, result.taskId(), result.picture(),

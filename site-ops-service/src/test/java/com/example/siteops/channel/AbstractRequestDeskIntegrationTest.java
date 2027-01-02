@@ -121,7 +121,8 @@ abstract class AbstractRequestDeskIntegrationTest {
         SupportRequest request = onlyOpen();
         assertThat(request.body()).isEqualTo("2. kat asansörü çalışmıyor");
         assertThat(request.requesterPersonId()).isEqualTo(engineer.id());
-        assertThat(lastTo(engineer)).startsWith("Talebiniz *T" + request.refNo() + "* kaydedildi");
+        assertThat(lastTo(engineer)).isEqualTo("Destek talebiniz açılmıştır. Talep numaranız: *T" + request.refNo()
+                + "*\nİşleme alındığında ve çözüldüğünde size bilgi verilecektir.");
         assertThat(lastTo(director)).startsWith("Yeni talep *T" + request.refNo() + "* — Murat Kaya\n"
                 + "2. kat asansörü çalışmıyor");
         assertThat(count("task")).isEqualTo(tasksBefore);
