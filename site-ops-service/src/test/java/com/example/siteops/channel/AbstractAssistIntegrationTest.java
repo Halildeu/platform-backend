@@ -1,0 +1,320 @@
+package com.example.siteops.channel;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.example.siteops.conversation.MessageReader;
+import com.example.siteops.conversation.Reading;
+import com.example.siteops.conversation.ReadingRequest;
+import com.example.siteops.service.Person;
+import com.example.siteops.service.PersonDirectory;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+/**
+ * Words the line cannot make sense of, read by a reader. The reader is a
+ * stand-in here: what is proven is what the line does with a reading, and
+ * which words ever reach a reader. Run on H2 and on PostgreSQL.
+ */
+@SpringBootTest
+@AutoConfigureMockMvc
+@TestPropertySource(properties = {
+        "site-ops.waha.enabled=true",
+        "site-ops.waha.base-url=http://waha.test",
+        "site-ops.waha.api-key=synthetic-api-key",
+        "site-ops.waha.session=saha",
+        "site-ops.waha.hmac-key=synthetic-webhook-key",
+        "site-ops.waha.org-id=5b1f0c1e-0000-4000-8000-0000000000ad",
+        "site-ops.waha.send-gap=0ms",
+        "site-ops.waha.polling-enabled=false",
+        "site-ops.assist.enabled=true",
+        "site-ops.assist.base-url=http://assist.test",
+        "site-ops.assist.token=synthetic-assist-token",
+        "site-ops.assist.persons=5b1f0c1e-0000-4000-8000-0000000a0001",
+})
+abstract class AbstractAssistIntegrationTest {
+
+    private static final UUID ORG = UUID.fromString("5b1f0c1e-0000-4000-8000-0000000000ad");
+    private static final UUID READ_FOR = UUID.fromString("5b1f0c1e-0000-4000-8000-0000000a0001");
+    private static final String READ_FOR_PHONE = "905300000001";
+    private static final String KEY = "synthetic-webhook-key";
+
+    @Autowired
+    private MockMvc mvc;
+    @Autowired
+    private InboundProcessor processor;
+    @Autowired
+    private PersonDirectory people;
+    @Autowired
+    private JdbcClient jdbc;
+    @Autowired
+    private ObjectMapper json;
+
+    @MockitoBean
+    private MessagingGateway gateway;
+    @MockitoBean
+    private MessageReader reader;
+
+    private final AtomicInteger sequence = new AtomicInteger();
+    private Person director;
+    private Person foreman;
+    private long tasksBefore;
+
+    @BeforeEach
+    void setUp() {
+        jdbc.sql("DELETE FROM outbound_message").update();
+        jdbc.sql("DELETE FROM inbound_message").update();
+        jdbc.sql("DELETE FROM channel_identity").update();
+        jdbc.sql("DELETE FROM support_request WHERE org_id = :org").param("org", ORG).update();
+        jdbc.sql("UPDATE person SET active = FALSE").update();
+        // The one person the configuration names has to keep the same id between runs.
+        if (people.find(ORG, READ_FOR).isEmpty()) {
+            jdbc.sql("""
+                    INSERT INTO person (id, org_id, full_name, phone, manager_id, active, created_at)
+                    VALUES (:id, :org, 'Halil Demir', :phone, NULL, TRUE, :now)
+                    """).param("id", READ_FOR).param("org", ORG).param("phone", READ_FOR_PHONE)
+                    .param("now", OffsetDateTime.now()).update();
+        }
+        jdbc.sql("UPDATE person SET active = TRUE WHERE id = :id").param("id", READ_FOR).update();
+        people.setAdmin(ORG, READ_FOR, true);
+        director = people.find(ORG, READ_FOR).orElseThrow();
+        when(gateway.phoneOf(READ_FOR_PHONE + "@c.us")).thenReturn(Optional.of(READ_FOR_PHONE));
+        foreman = person("Murat Yıldız", director.id());
+        when(gateway.sendText(anyString(), anyString(), any())).thenReturn(Optional.of("true_x_3EB000000001"));
+        tasksBefore = count("task");
+    }
+
+    @Test
+    void lookingSomethingUpRunsAtOnce() throws Exception {
+        reads(new Reading(Reading.Kind.COMMAND, "kişiler", null));
+
+        say(director, "kimler kayıtlı acaba");
+
+        assertThat(lastTo(director)).startsWith("Kayıtlı kişiler (2):");
+    }
+
+    @Test
+    void aCommandThatChangesSomethingIsPutToTheWriterAndRunsOnTheirYes() throws Exception {
+        reads(new Reading(Reading.Kind.COMMAND, "iş ver Murat Yıldız: Korkuluk montajı", null));
+
+        say(director, "Murat ustaya korkuluk montajını verelim");
+
+        assertThat(lastTo(director)).isEqualTo("Şunu yapmamı mı istiyorsunuz?\n"
+                + "*iş ver Murat Yıldız: Korkuluk montajı*\nDoğruysa *evet* yazın; değilse ne istediğinizi yazın.");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+
+        say(director, "Evet");
+
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+        assertThat(lastTo(foreman)).startsWith("Yeni iş");
+        // The yes is an answer to the line's own question: it never leaves the service.
+        verify(reader, times(1)).read(any());
+    }
+
+    @Test
+    void anythingButYesLeavesItUndoneAndIsReadAgain() throws Exception {
+        reads(new Reading(Reading.Kind.COMMAND, "iş ver Murat Yıldız: Korkuluk montajı", null));
+        say(director, "Murat ustaya korkuluk montajını verelim");
+
+        reads(new Reading(Reading.Kind.ASK, null, "Korkuluk montajını kime verelim?"));
+        say(director, "yok ona değil başkasına");
+
+        assertThat(lastTo(director)).isEqualTo("Korkuluk montajını kime verelim?");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+        verify(reader, times(2)).read(any());
+    }
+
+    @Test
+    void noUnderAProposalDoesNothingAndIsNotRead() throws Exception {
+        reads(new Reading(Reading.Kind.COMMAND, "iş ver Murat Yıldız: Korkuluk montajı", null));
+        say(director, "Murat ustaya korkuluk montajını verelim");
+
+        say(director, "hayır");
+
+        assertThat(lastTo(director)).isEqualTo("Tamam, bir işlem yapmadım.");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+        verify(reader, times(1)).read(any());
+    }
+
+    @Test
+    void aQuestionFromTheReaderGoesBackAsItIs() throws Exception {
+        reads(new Reading(Reading.Kind.ASK, null, "Hangi işi kastediyorsunuz?"));
+
+        say(director, "şu iş ne oldu");
+
+        assertThat(lastTo(director)).isEqualTo("Hangi işi kastediyorsunuz?");
+    }
+
+    @Test
+    void whenTheReaderSaysNothingTheLineAnswersAsBefore() throws Exception {
+        when(reader.read(any())).thenReturn(Optional.empty());
+        say(director, "bugün hava çok güzel oldu");
+        assertThat(lastTo(director)).startsWith("Anlayamadım.");
+
+        reads(new Reading(Reading.Kind.NONE, null, null));
+        say(director, "yarın da güzel olacak galiba");
+        assertThat(lastTo(director)).startsWith("Anlayamadım.");
+
+        when(reader.read(any())).thenThrow(new IllegalStateException("reader down"));
+        say(director, "öbür gün belli değil ama");
+        assertThat(lastTo(director)).startsWith("Anlayamadım.");
+        assertThat(count("inbound_message WHERE status = 'HANDLED'")).isEqualTo(3);
+    }
+
+    @Test
+    void aReadingThatIsNoCommandIsNeverOffered() throws Exception {
+        for (String command : List.of("merhaba dünya", "iş ver Murat Yıldız: {} kalıp",
+                "iş ver Murat Yıldız: " + "a".repeat(200), "  ")) {
+            reads(new Reading(Reading.Kind.COMMAND, command, null));
+            say(director, "bir şeyler yapılsın artık " + next());
+            assertThat(lastTo(director)).as(command).startsWith("Anlayamadım.");
+        }
+        assertThat(count("task")).isEqualTo(tasksBefore);
+    }
+
+    @Test
+    void theWritersOwnRightsStillDecide() throws Exception {
+        people.setAdmin(ORG, READ_FOR, false);
+        reads(new Reading(Reading.Kind.COMMAND, "talep ata 1 Murat Yıldız, yarın", null));
+        say(director, "birinci talebi Murat ustaya verelim yarına");
+
+        say(director, "evet");
+
+        assertThat(lastTo(director)).isEqualTo("Talepleri yalnız yönetici görür ve atar.");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+    }
+
+    @Test
+    void onlyThePeopleNamedAreRead() throws Exception {
+        say(foreman, "bugün hava çok güzel oldu");
+
+        assertThat(lastTo(foreman)).startsWith("Anlayamadım.");
+        verify(reader, never()).read(any());
+    }
+
+    @Test
+    void commandsAnswersAndMediaNeverLeaveTheService() throws Exception {
+        say(director, "işlerim");
+        say(director, "talep Vinç arızalı");
+        say(director, "Murat Yıldız, yarın");
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+        ObjectNode voice = envelope(next(), READ_FOR_PHONE + "@c.us", "bunu bir dinle lütfen");
+        ObjectNode payload = (ObjectNode) voice.get("payload");
+        payload.put("hasMedia", true);
+        payload.putObject("media").putNull("url").put("mimetype", "audio/ogg; codecs=opus");
+        deliver(voice);
+        processor.runOnce();
+
+        verify(reader, never()).read(any());
+    }
+
+    @Test
+    void theReaderIsGivenOnlyWhatTheWriterCouldSee() throws Exception {
+        say(foreman, "bana özel bir not yazıyorum");
+        reads(new Reading(Reading.Kind.ASK, null, "Ne yapmak istersiniz?"));
+        say(director, "önce bir şey soracaktım");
+        say(director, "şantiyede durum nedir bugün");
+
+        ArgumentCaptor<ReadingRequest> asked = ArgumentCaptor.forClass(ReadingRequest.class);
+        verify(reader, times(2)).read(asked.capture());
+        ReadingRequest last = asked.getAllValues().get(1);
+        assertThat(last.writer()).isEqualTo("Halil Demir");
+        assertThat(last.admin()).isTrue();
+        assertThat(last.message()).isEqualTo("şantiyede durum nedir bugün");
+        assertThat(last.people()).containsExactly("Halil Demir", "Murat Yıldız");
+        assertThat(last.commands()).contains("*işlerim*").contains("*talep ata 5 Ad Soyad, yarın*");
+        assertThat(last.situation()).contains("Bekleyen talep yok.");
+        assertThat(last.recent()).containsExactly("Kişi: önce bir şey soracaktım", "Hat: Ne yapmak istersiniz?");
+        // No phone number, nobody else's words.
+        assertThat(last.toString()).doesNotContain(foreman.phone()).doesNotContain(READ_FOR_PHONE)
+                .doesNotContain("özel bir not");
+    }
+
+    // ---------- helpers ----------
+
+    private void reads(Reading reading) {
+        when(reader.read(any())).thenReturn(Optional.of(reading));
+    }
+
+    private Person person(String name, UUID managerId) {
+        Person person = people.add(ORG, name,
+                "9053" + String.format("%08d", ThreadLocalRandom.current().nextInt(100_000_000)), managerId);
+        when(gateway.phoneOf(person.phone() + "@c.us")).thenReturn(Optional.of(person.phone()));
+        return person;
+    }
+
+    private void say(Person who, String text) throws Exception {
+        deliver(envelope(next(), who.phone() + "@c.us", text));
+        processor.runOnce();
+    }
+
+    private String next() {
+        return "A" + sequence.incrementAndGet();
+    }
+
+    private void deliver(ObjectNode event) throws Exception {
+        byte[] body = json.writeValueAsBytes(event);
+        mvc.perform(post(WahaWebhookController.PATH)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body)
+                        .header("X-Webhook-Hmac", WahaSignature.sign(KEY, body))
+                        .header("X-Webhook-Hmac-Algorithm", "sha512"))
+                .andExpect(status().isNoContent());
+    }
+
+    private ObjectNode envelope(String id, String from, String text) {
+        ObjectNode event = json.createObjectNode();
+        event.put("id", "evt_" + id);
+        event.put("timestamp", Instant.now().toEpochMilli());
+        event.put("event", "message");
+        event.put("session", "saha");
+        ObjectNode payload = event.putObject("payload");
+        payload.put("id", "false_" + from + "_" + id);
+        payload.put("timestamp", Instant.now().getEpochSecond());
+        payload.put("from", from);
+        payload.put("fromMe", false);
+        payload.put("to", "900000000000@c.us");
+        payload.put("body", text);
+        payload.put("hasMedia", false);
+        event.put("engine", "GOWS");
+        return event;
+    }
+
+    private String lastTo(Person person) {
+        List<String> all = jdbc.sql("""
+                SELECT body FROM outbound_message WHERE person_id = :p
+                 ORDER BY created_at DESC, dedupe_key DESC LIMIT 1
+                """).param("p", person.id()).query(String.class).list();
+        assertThat(all).as("a message for " + person.fullName()).hasSize(1);
+        return all.get(0);
+    }
+
+    private long count(String table) {
+        return jdbc.sql("SELECT COUNT(*) FROM " + table).query(Long.class).single();
+    }
+}

@@ -2,6 +2,7 @@ package com.example.siteops.channel;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -152,6 +153,24 @@ public class OutboundStore {
                 .query(String.class)
                 .list();
         return asked.size() == 1 ? Optional.of(asked.get(0)) : Optional.empty();
+    }
+
+    /** What we wrote to this person lately, newest first. */
+    public List<InboundStore.Said> recentTo(UUID orgId, UUID personId, Instant since, int limit) {
+        return jdbc.sql("""
+                SELECT created_at, body FROM outbound_message
+                 WHERE org_id = :orgId AND person_id = :personId AND channel = :channel
+                   AND created_at >= :since
+                 ORDER BY created_at DESC
+                 LIMIT :limit
+                """)
+                .param("orgId", orgId)
+                .param("personId", personId)
+                .param("channel", InboundStore.CHANNEL)
+                .param("since", OffsetDateTime.ofInstant(since, java.time.ZoneOffset.UTC))
+                .param("limit", limit)
+                .query((rs, row) -> new InboundStore.Said(rs.getTimestamp(1).toInstant(), false, rs.getString(2)))
+                .list();
     }
 
     /** The key {@link InboundProcessor} gives to each part of an answer to a received message. */
