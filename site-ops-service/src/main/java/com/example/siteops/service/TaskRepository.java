@@ -157,6 +157,19 @@ public class TaskRepository {
                 .list();
     }
 
+    /** Every record of one kind that is not over yet, oldest number first. */
+    public List<Task> findOpenOfKind(UUID orgId, TaskKind kind) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                 FROM task
+                WHERE org_id = :orgId AND kind = :kind AND status NOT IN ('CLOSED', 'CANCELLED')
+                ORDER BY ref_no
+                """)
+                .param("orgId", orgId)
+                .param("kind", kind.name())
+                .query(TaskRepository::map)
+                .list();
+    }
+
     /** Tasks this person handed out that stand in one of the given states, oldest number first. */
     public List<Task> findGivenBy(UUID orgId, UUID assignerId, Collection<TaskStatus> statuses) {
         return jdbc.sql("SELECT " + COLUMNS + """

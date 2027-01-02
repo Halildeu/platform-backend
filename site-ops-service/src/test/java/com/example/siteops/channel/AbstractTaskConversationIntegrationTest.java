@@ -343,6 +343,98 @@ abstract class AbstractTaskConversationIntegrationTest {
         assertThat(count("task")).isEqualTo(before + 2);
     }
 
+    // ---------- nonconformances and observations ----------
+
+    @Test
+    void aNonconformanceIsOpenedGivenAcceptedProvedAndClosedLikeATaskUnderItsOwnName() throws Exception {
+        long before = count("task");
+
+        say(quality, "ncr Murat Kaya: 3. kat kolon paspayı yetersiz");
+
+        Task ncr = newest(1).get(0);
+        long no = ncr.refNo();
+        assertThat(count("task")).isEqualTo(before + 1);
+        assertThat(ncr.kind()).isEqualTo(TaskKind.NCR);
+        assertThat(ncr.assignerId()).isEqualTo(quality.id());
+        assertThat(ncr.assigneeId()).isEqualTo(engineer.id());
+        assertThat(lastTo(quality)).isEqualTo("NCR *#" + no + "* açıldı → Murat Kaya\n3. kat kolon paspayı yetersiz");
+        assertThat(lastTo(engineer)).startsWith("Yeni NCR *#" + no + "*: 3. kat kolon paspayı yetersiz\n"
+                + "Veren: Zeynep Aksoy");
+
+        say(engineer, "kabul " + no + " 3 gün");
+        say(engineer, "işlerim");
+        assertThat(lastTo(engineer)).contains("#" + no + " [NCR] 3. kat kolon paspayı yetersiz — termin "
+                + DAY.format(tasks.today().plusDays(3)));
+        say(quality, "ncrlar");
+        assertThat(lastTo(quality)).isEqualTo("Açık NCR'lar (1):\n#" + no + " 3. kat kolon paspayı yetersiz — "
+                + "Murat Kaya · termin " + DAY.format(tasks.today().plusDays(3)) + " (açan: Zeynep Aksoy)");
+        say(quality, "gözlemler");
+        assertThat(lastTo(quality)).isEqualTo("Açık gözlem yok.");
+
+        // Closed only with evidence, and by whoever opened it.
+        say(engineer, "yaptım " + no);
+        assertThat(reload(ncr).status()).isEqualTo(TaskStatus.ACCEPTED);
+        assertThat(lastTo(engineer)).contains("fotoğraf gerekli");
+        photo(engineer, "yaptım " + no);
+        assertThat(reload(ncr).status()).isEqualTo(TaskStatus.DONE_REPORTED);
+        say(quality, "onay " + no);
+
+        assertThat(reload(ncr).status()).isEqualTo(TaskStatus.CLOSED);
+        say(quality, "ncrlar");
+        assertThat(lastTo(quality)).isEqualTo("Açık NCR yok.");
+    }
+
+    @Test
+    void anObservationGoesToSeveralAndTheDeskSeesAllWhileOthersSeeOnlyTheirOwn() throws Exception {
+        people.setAdmin(ORG, director.id(), true);
+
+        say(quality, "gözlem Murat Kaya, Murat Yıldız: Cephe iskelesinde korkuluk eksik");
+
+        List<Task> opened = newest(2);
+        long no = opened.get(0).refNo();
+        assertThat(opened).allMatch(task -> task.kind() == TaskKind.OBSERVATION);
+        assertThat(lastTo(quality)).isEqualTo("2 gözlem açıldı: Cephe iskelesinde korkuluk eksik\n*#" + no
+                + "* → Murat Kaya\n*#" + (no + 1) + "* → Murat Yıldız");
+        assertThat(lastTo(foreman)).startsWith("Yeni gözlem *#" + (no + 1) + "*: Cephe iskelesinde korkuluk eksik");
+
+        say(director, "gözlemler");
+        assertThat(lastTo(director)).isEqualTo("Açık gözlemler (2):\n#" + no + " Cephe iskelesinde korkuluk eksik — "
+                + "Murat Kaya · kabul bekleniyor (açan: Zeynep Aksoy)\n#" + (no + 1)
+                + " Cephe iskelesinde korkuluk eksik — Murat Yıldız · kabul bekleniyor (açan: Zeynep Aksoy)");
+        // Somebody who is no admin sees the one that is theirs.
+        say(foreman, "gözlemler");
+        assertThat(lastTo(foreman)).isEqualTo("Açık gözlemler (1):\n#" + (no + 1)
+                + " Cephe iskelesinde korkuluk eksik — Murat Yıldız · kabul bekleniyor (açan: Zeynep Aksoy)");
+        say(foreman, "ncrlar");
+        assertThat(lastTo(foreman)).isEqualTo("Açık NCR yok.");
+        // An ordinary task is neither.
+        say(quality, "iş ver Murat Yıldız: Numune kabı");
+        say(director, "gözlemler");
+        assertThat(lastTo(director)).startsWith("Açık gözlemler (2):");
+        say(quality, "verdiklerim");
+        assertThat(lastTo(quality)).contains("#" + no + " [Gözlem] Cephe iskelesinde korkuluk eksik — Murat Kaya")
+                .contains(" Numune kabı — Murat Yıldız").doesNotContain("[Gözlem] Numune");
+    }
+
+    @Test
+    void openingOneWithoutTheRestIsAskedForAndTalkAboutThemOpensNothing() throws Exception {
+        long before = count("task");
+
+        say(quality, "ncr");
+        assertThat(lastTo(quality)).startsWith("Şöyle yazın: *ncr Ad Soyad: uygunsuzluk tanımı*");
+        say(quality, "Murat Kaya: Numune alınmadı");
+        assertThat(count("task")).isEqualTo(before + 1);
+        assertThat(newest(1).get(0).kind()).isEqualTo(TaskKind.NCR);
+
+        say(quality, "gözlem");
+        assertThat(lastTo(quality)).startsWith("Şöyle yazın: *gözlem Ad Soyad: gözlem tanımı*");
+        say(quality, "hayır");
+
+        say(quality, "NCR açmak istiyorum");
+        say(quality, "ncr Ahmet: Numune alınmadı");
+        assertThat(count("task")).isEqualTo(before + 1);
+    }
+
     @Test
     void whileShowingPicturesIsOffAPictureOnATaskIsToldInWords() throws Exception {
         Task task = accepted("Perde betonu");

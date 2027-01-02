@@ -98,7 +98,7 @@ public class TaskConversation implements ConversationHandler {
     /** How many undecided requests one number outside the directory may have at a time. */
     /** Commands that only look something up: a reader's reading of these runs without asking. */
     private static final Set<Verb> LOOKS_UP = Set.of(Verb.LIST_MINE, Verb.HELP, Verb.MENU, Verb.LIST_PEOPLE,
-            Verb.LIST_REQUESTS, Verb.PICTURES, Verb.LIST_GIVEN);
+            Verb.LIST_REQUESTS, Verb.PICTURES, Verb.LIST_GIVEN, Verb.LIST_NCR, Verb.LIST_OBSERVATIONS);
     private static final int MAX_READ = 600;
     private static final int MAX_READ_ANSWER = 700;
     /** A proposed command has to fit, with the yes-only mark, where offers are kept. */
@@ -135,6 +135,9 @@ public class TaskConversation implements ConversationHandler {
             *iş ver Ad Soyad, Ad Soyad: iş tanımı* — aynı işi birden çok kişiye verir; her birinin işi ayrı numarayla izlenir
             *bağlı iş 12 Ad Soyad: iş tanımı* — 12 numaralı iş için gereken başka bir işi açar (satın alma, ön hazırlık)
             *verdiklerim* — verdiğiniz ve henüz kapanmamış işler
+            *ncr Ad Soyad: uygunsuzluk tanımı* — uygunsuzluk (NCR) açar, düzeltmesi için o kişiye verir; fotoğrafın açıklamasına yazılabilir
+            *gözlem Ad Soyad: gözlem tanımı* — saha gözlemi (observation) açar, giderilmesi için o kişiye verir
+            *ncrlar*, *gözlemler* — açık NCR'lar ve gözlemler; iş gibi kabul edilir, fotoğrafla *yaptım* denir, *onay* ile kapanır
             *kabul 12 yarın* — işi kabul eder, termin verir (yarın, cuma, 3 gün, 15.01)
             *ret 12* — işi reddeder
             *devret 12* — işi üst amirinize devreder
@@ -392,6 +395,11 @@ public class TaskConversation implements ConversationHandler {
             case MENU -> menu(sender);
             case LIST_PEOPLE -> List.of(Outgoing.reply(directory(sender)));
             case LIST_GIVEN -> List.of(Outgoing.reply(given(sender)));
+            case LIST_NCR -> List.of(Outgoing.reply(openOfKind(sender, TaskKind.NCR)));
+            case LIST_OBSERVATIONS -> List.of(Outgoing.reply(openOfKind(sender, TaskKind.OBSERVATION)));
+            case OPEN_NCR -> guarded(null, () -> assign(sender, message, parsed.rest(), null, TaskKind.NCR));
+            case OPEN_OBSERVATION ->
+                    guarded(null, () -> assign(sender, message, parsed.rest(), null, TaskKind.OBSERVATION));
             case ADD_PERSON -> guarded(null, () -> addPerson(sender, parsed.rest()));
             case NEW_REQUEST -> guarded(null, () -> newRequest(sender, message, parsed.rest()));
             case LIST_REQUESTS -> listRequests(sender);
@@ -420,25 +428,25 @@ public class TaskConversation implements ConversationHandler {
         List<Task> held = tasks.findHeldBy(org, person.id(), OPEN_FOR_HOLDER);
         if (!held.isEmpty()) {
             blocks.add(block("Üzerinizdeki işler", held,
-                    task -> "#" + task.refNo() + " " + task.title() + " — " + standing(task, today)
+                    task -> "#" + task.refNo() + " " + listed(task) + " — " + standing(task, today)
                             + links(org, task)));
         }
         List<Task> review = tasks.findAwaitingReviewBy(org, person.id());
         if (!review.isEmpty()) {
             blocks.add(block("Kontrolünüzü bekleyenler", review,
-                    task -> "#" + task.refNo() + " " + task.title() + " — " + name(org, task.assigneeId())
+                    task -> "#" + task.refNo() + " " + listed(task) + " — " + name(org, task.assigneeId())
                             + " tamamladı: *onay " + task.refNo() + "* / *iade " + task.refNo() + "*"));
         }
         List<Task> closure = tasks.findAwaitingClosureBy(org, person.id());
         if (!closure.isEmpty()) {
             blocks.add(block("Kapanış onayınızı bekleyenler", closure,
-                    task -> "#" + task.refNo() + " " + task.title() + " — *onay " + task.refNo()
+                    task -> "#" + task.refNo() + " " + listed(task) + " — *onay " + task.refNo()
                             + "* / *iade " + task.refNo() + "*"));
         }
         List<Task> declined = tasks.findDeclinedAssignedBy(org, person.id());
         if (!declined.isEmpty()) {
             blocks.add(block("Reddedilen işleriniz", declined,
-                    task -> "#" + task.refNo() + " " + task.title() + " — " + name(org, task.assigneeId())
+                    task -> "#" + task.refNo() + " " + listed(task) + " — " + name(org, task.assigneeId())
                             + " reddetti: *aktar " + task.refNo() + " Ad Soyad* / *iptal " + task.refNo() + "*"));
         }
         return blocks.isEmpty() ? NOTHING_OPEN : String.join("\n\n", blocks);
@@ -476,16 +484,40 @@ public class TaskConversation implements ConversationHandler {
         if (list.isEmpty()) {
             return "Verdiğiniz açık iş yok.";
         }
-        return block("Verdiğiniz açık işler", list, task -> "#" + task.refNo() + " " + task.title() + " — "
-                + name(org, task.assigneeId()) + " · " + switch (task.status()) {
-                    case ASSIGNED -> "kabul bekleniyor";
-                    case REJECTED -> "reddetti";
-                    case ESCALATED -> "üst amirine devredildi";
-                    case DONE_REPORTED -> "tamamladı, kontrol bekliyor";
-                    case CLOSURE_PENDING -> "kapanış onayı bekliyor";
-                    case RETURNED -> "düzeltmede" + due(task, today);
-                    default -> "termin" + due(task, today);
-                } + links(org, task));
+        return block("Verdiğiniz açık işler", list, task -> "#" + task.refNo() + " " + listed(task) + " — "
+                + name(org, task.assigneeId()) + " · " + progress(task, today) + links(org, task));
+    }
+
+    /** Where a task stands, said about whoever holds it. */
+    private static String progress(Task task, LocalDate today) {
+        return switch (task.status()) {
+            case ASSIGNED -> "kabul bekleniyor";
+            case REJECTED -> "reddetti";
+            case ESCALATED -> "üst amirine devredildi";
+            case DONE_REPORTED -> "tamamladı, kontrol bekliyor";
+            case CLOSURE_PENDING -> "kapanış onayı bekliyor";
+            case RETURNED -> "düzeltmede" + due(task, today);
+            default -> "termin" + due(task, today);
+        };
+    }
+
+    /**
+     * The nonconformances or observations that are not over yet. An admin
+     * sees all of them; anybody else those they opened, hold or sign off.
+     */
+    private String openOfKind(Person person, TaskKind kind) {
+        UUID org = person.orgId();
+        LocalDate today = taskService.today();
+        boolean admin = people.isAdmin(org, person.id());
+        List<Task> list = tasks.findOpenOfKind(org, kind).stream()
+                .filter(task -> admin || isParty(person, task)).toList();
+        String heading = kind == TaskKind.NCR ? "Açık NCR'lar" : "Açık gözlemler";
+        if (list.isEmpty()) {
+            return kind == TaskKind.NCR ? "Açık NCR yok." : "Açık gözlem yok.";
+        }
+        return block(heading, list, task -> "#" + task.refNo() + " " + task.title() + " — "
+                + name(org, task.assigneeId()) + " · " + progress(task, today)
+                + " (açan: " + name(org, task.assignerId()) + ")");
     }
 
     private static String standing(Task task, LocalDate today) {
@@ -915,17 +947,29 @@ public class TaskConversation implements ConversationHandler {
     // ---------- handing out ----------
 
     private List<Outgoing> assign(Person sender, InboundMessage message, String rest) {
-        return assign(sender, message, rest, null);
+        return assign(sender, message, rest, null, TaskKind.TASK);
+    }
+
+    private List<Outgoing> assign(Person sender, InboundMessage message, String rest, Task parent) {
+        return assign(sender, message, rest, parent, TaskKind.TASK);
     }
 
     /**
      * Hands a task out: to one person, or the same job to several, each with a
      * task of their own. {@code parent} is the task it is opened for, if any.
+     * A nonconformance or an observation is handed out the same way and
+     * runs the same course; only what it is called differs.
      */
-    private List<Outgoing> assign(Person sender, InboundMessage message, String rest, Task parent) {
+    private List<Outgoing> assign(Person sender, InboundMessage message, String rest, Task parent, TaskKind kind) {
         UUID org = sender.orgId();
         int colon = rest.indexOf(':');
         if (colon < 1 || colon == rest.length() - 1) {
+            if (kind != TaskKind.TASK) {
+                String word = kind == TaskKind.NCR ? "ncr" : "gözlem";
+                return ask("Şöyle yazın: *" + word + " Ad Soyad: " + (kind == TaskKind.NCR ? "uygunsuzluk" : "gözlem")
+                        + " tanımı*\nFotoğrafı varsa fotoğrafın açıklamasına yazın; fotoğraf kayda eklenir.\n"
+                        + "Bu mesajı yanıtlayarak yalnız *Ad Soyad: tanım* da yazabilirsiniz.", word);
+            }
             return parent != null
                     ? ask("Şöyle yazın: *bağlı iş " + parent.refNo() + " Ad Soyad: iş tanımı*\n"
                             + "Bu mesajı yanıtlayarak yalnız *Ad Soyad: iş tanımı* da yazabilirsiniz.",
@@ -943,10 +987,12 @@ public class TaskConversation implements ConversationHandler {
         }
         title = title.replaceAll("\\s+", " ").strip();
         if (title.isEmpty()) {
-            return say("İş tanımı boş olamaz. Örnek: *iş ver Ad Soyad: 3. kat kalıp sökümü*");
+            return say(kind == TaskKind.TASK ? "İş tanımı boş olamaz. Örnek: *iş ver Ad Soyad: 3. kat kalıp sökümü*"
+                    : "Tanım boş olamaz.");
         }
         if (title.length() > MAX_TITLE) {
-            return say("İş tanımı en fazla " + MAX_TITLE + " karakter olabilir; kısaltıp tekrar yazın.");
+            return say((kind == TaskKind.TASK ? "İş tanımı" : "Tanım") + " en fazla " + MAX_TITLE
+                    + " karakter olabilir; kısaltıp tekrar yazın.");
         }
         // Several names, with commas or "ve" between them: the same job for each.
         String[] typedNames = Arrays.stream(rest.substring(0, colon).split("\\s*,\\s*|\\s+ve\\s+"))
@@ -983,8 +1029,8 @@ public class TaskConversation implements ConversationHandler {
         List<Outgoing> notices = new ArrayList<>();
         for (Person assignee : assignees) {
             Task task = parent == null
-                    ? taskService.assign(org, TaskKind.TASK, title, null, sender.id(), assignee.id(), approverId)
-                    : taskService.assignLinked(org, parent.id(), TaskKind.TASK, title, sender.id(), assignee.id(),
+                    ? taskService.assign(org, kind, title, null, sender.id(), assignee.id(), approverId)
+                    : taskService.assignLinked(org, parent.id(), kind, title, sender.id(), assignee.id(),
                             approverId);
             opened.add(task);
             // Written under a picture: the picture shows the work and goes on the task.
@@ -1010,12 +1056,13 @@ public class TaskConversation implements ConversationHandler {
         Task first = opened.get(0);
         StringBuilder text = new StringBuilder();
         if (many) {
-            text.append(opened.size()).append(" iş açıldı: ").append(first.title());
+            text.append(opened.size()).append(' ').append(kindName(kind)).append(" açıldı: ").append(first.title());
             for (int i = 0; i < opened.size(); i++) {
                 text.append("\n*#").append(opened.get(i).refNo()).append("* → ").append(assignees.get(i).fullName());
             }
         } else {
-            text.append("*#").append(first.refNo()).append("* açıldı → ").append(assignees.get(0).fullName())
+            text.append(kind == TaskKind.TASK ? "" : kindTitle(kind) + " ")
+                    .append("*#").append(first.refNo()).append("* açıldı → ").append(assignees.get(0).fullName())
                     .append('\n').append(first.title());
         }
         if (parent != null) {
@@ -1049,9 +1096,28 @@ public class TaskConversation implements ConversationHandler {
         return out;
     }
 
+    /** What a record is called inside a sentence. */
+    private static String kindName(TaskKind kind) {
+        return switch (kind) {
+            case NCR -> "NCR";
+            case OBSERVATION -> "gözlem";
+            default -> "iş";
+        };
+    }
+
+    /** What a record is called at the start of a line. */
+    private static String kindTitle(TaskKind kind) {
+        return kind == TaskKind.OBSERVATION ? "Gözlem" : kindName(kind);
+    }
+
+    /** The title as it stands in a list: what is no ordinary task says what it is. */
+    private static String listed(Task task) {
+        return (task.kind() == TaskKind.TASK ? "" : "[" + kindTitle(task.kind()) + "] ") + task.title();
+    }
+
     private static String newTask(Task task, String from) {
         long no = task.refNo();
-        return "Yeni iş *#" + no + "*: " + task.title()
+        return "Yeni " + kindName(task.kind()) + " *#" + no + "*: " + task.title()
                 + "\nVeren: " + from
                 + "\nKabul için bu mesajı yanıtlayıp termin yazın: *yarın*, *cuma*, *3 gün* ya da *15.01*"
                 + "\nYapamıyorsanız: *ret " + no + "* · Üst amirinize: *devret " + no + "*";
