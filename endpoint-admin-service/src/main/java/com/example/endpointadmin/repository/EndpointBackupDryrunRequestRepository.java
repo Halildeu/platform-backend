@@ -55,4 +55,8 @@ public interface EndpointBackupDryrunRequestRepository
             UUID tenantId, UUID deviceId, BackupDryrunRequestState state);
 
     Optional<EndpointBackupDryrunRequest> findByTenantIdAndId(UUID tenantId, UUID id);
+
+    /** AUDIT-002: the request a dispatched command came from. */
+    List<EndpointBackupDryrunRequest> findByTenantIdAndDeviceIdAndCommandId(
+            UUID tenantId, UUID deviceId, UUID commandId);
 }

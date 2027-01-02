@@ -16,4 +16,9 @@ public class NoOpAuditChainLock implements AuditChainLock {
     public void lockTenantChain(UUID tenantId) {
         // intentionally empty — see class javadoc
     }
+
+    @Override
+    public void lockDeviceReference(UUID deviceId) {
+        // no-op
+    }
 }

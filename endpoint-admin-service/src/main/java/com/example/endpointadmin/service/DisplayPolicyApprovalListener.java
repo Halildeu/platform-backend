@@ -21,6 +21,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -115,14 +116,26 @@ public class DisplayPolicyApprovalListener {
         // Per-device single-flight: supersede any OTHER approved-queued
         // display-policy command (or 409 if one is mid-apply) BEFORE promoting,
         // so a throw rolls back this whole approval.
-        supersedePriorApprovedCommands(event.tenantId(), revision.getDeviceId(),
-                event.commandId(), now, event.decidedBySubject());
+        List<EndpointCommand> superseded =
+                supersedePriorApprovedCommands(revision.getDeviceId(), event.commandId(), now);
 
         promoteCurrent(event, revision, now);
+
+        // AUDIT-002: last, because the first event takes the tenant chain lock and
+        // no command row may be locked after that (see approveCommand).
+        for (EndpointCommand other : superseded) {
+            auditService.record(event.tenantId(), null, other, EVENT_SUPERSEDED, ACTION_SUPERSEDE,
+                    event.decidedBySubject(), other.getIdempotencyKey(),
+                    Map.of("supersededCommandId", other.getId().toString(),
+                            "supersededByCommandId", event.commandId().toString()),
+                    null, null);
+        }
     }
 
-    private void supersedePriorApprovedCommands(UUID tenantId, UUID deviceId,
-                                                UUID approvedCommandId, Instant now, String subject) {
+    /** Locks and cancels the older approved commands; the caller records them. */
+    private List<EndpointCommand> supersedePriorApprovedCommands(UUID deviceId, UUID approvedCommandId,
+                                                                 Instant now) {
+        List<EndpointCommand> superseded = new ArrayList<>();
         for (UUID otherId :
                 commandRepository.findActiveDisplayPolicyCommandIdsForDevice(deviceId, approvedCommandId)) {
             EndpointCommand other =
@@ -137,11 +150,7 @@ public class DisplayPolicyApprovalListener {
                 other.setStatus(CommandStatus.CANCELLED);
                 other.setCancelledAt(now);
                 commandRepository.save(other);
-                auditService.record(tenantId, null, other, EVENT_SUPERSEDED, ACTION_SUPERSEDE, subject,
-                        other.getIdempotencyKey(),
-                        Map.of("supersededCommandId", other.getId().toString(),
-                                "supersededByCommandId", approvedCommandId.toString()),
-                        null, null);
+                superseded.add(other);
             } else {
                 // APPROVED + in-flight (DELIVERED/ACKED/RUNNING): cannot supersede
                 // a command the agent is applying. Roll back this approval; the
@@ -151,6 +160,7 @@ public class DisplayPolicyApprovalListener {
                                 + "retry the approval shortly.");
             }
         }
+        return superseded;
     }
 
     private void promoteCurrent(CommandApprovalDecidedEvent event,

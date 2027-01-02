@@ -28,6 +28,17 @@ public interface AuditChainLock {
     void lockTenantChain(UUID tenantId);
 
     /**
+     * Take, early and by itself, the lock that the foreign key check of an audit
+     * row takes on its device. A writer that locks a command row and then chains
+     * an event calls this before the command row, which keeps one order for all of
+     * them: device, command rows, tenant chain. It waits for a transaction that
+     * updates the device, and does not block a claim or another result.
+     *
+     * @param deviceId device the later audit row will reference
+     */
+    void lockDeviceReference(UUID deviceId);
+
+    /**
      * Derive a stable 64-bit lock key from a tenant UUID. XOR of the two 64-bit
      * halves — deterministic, full-width (Codex 019e4f8e: do not use the
      * 32-bit {@code UUID.hashCode()}). Key collisions only over-serialize two

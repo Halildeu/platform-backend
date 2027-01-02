@@ -1,5 +1,6 @@
 package com.example.endpointadmin.service;
 
+import com.example.endpointadmin.audit.CommandReceiptEvidence;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResultRequest;
 import com.example.endpointadmin.model.CommandResultStatus;
 import com.example.endpointadmin.model.CommandType;
@@ -88,6 +89,56 @@ class EndpointUninstallAuditServiceTest {
                 UninstallEvidencePayloadPolicy.MAX_SUMMARY_BYTES_DEFAULT);
         service = new EndpointUninstallAuditService(
                 auditRepository, requestRepository, policy, auditService);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void theOneResultEventAlsoCarriesTheReceiptEvidence() {
+        when(requestRepository.findByTenantIdAndId(TENANT_ID, REQUEST_ID))
+                .thenReturn(Optional.of(pendingApprovalRequest()));
+        when(auditRepository.save(any(EndpointUninstallAudit.class)))
+                .thenAnswer(inv -> stampId(inv.getArgument(0)));
+        EndpointCommandResult result = dummyResult();
+
+        service.recordUninstallResult(uninstallCommand(), result, submitRequest(0),
+                uninstallDetails("SUCCEEDED_VERIFIED", "ABSENT"), NOW);
+
+        ArgumentCaptor<Map<String, Object>> metadata = ArgumentCaptor.forClass(Map.class);
+        verify(auditService, times(1)).record(eq(TENANT_ID), any(), any(),
+                eq("ENDPOINT_UNINSTALL_RESULT_RECORDED"), any(), any(), any(),
+                metadata.capture(), any(), any());
+        assertThat(metadata.getValue())
+                .containsEntry("requestId", REQUEST_ID.toString())
+                .containsEntry("resultStatus", "SUCCEEDED_VERIFIED")
+                .containsEntry("agentResultStatus", "SUCCEEDED")
+                .containsEntry("agentReceipt", "CONFIRMED_BY_RESULT")
+                .containsEntry("claimId", submitRequest(0).claimId())
+                .containsEntry("resultId", result.getId().toString())
+                .containsEntry("resultSha256", CommandReceiptEvidence.resultSha256(result))
+                .containsEntry("requestedBy", "alice")
+                .containsEntry("approvedBy", "bob")
+                .containsEntry("commandIssuedBy", "bob");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aRequestOfAnotherCommandNamesNobody() {
+        EndpointUninstallRequest request = pendingApprovalRequest();
+        request.setCommandId(UUID.randomUUID());
+        when(requestRepository.findByTenantIdAndId(TENANT_ID, REQUEST_ID)).thenReturn(Optional.of(request));
+        when(auditRepository.save(any(EndpointUninstallAudit.class)))
+                .thenAnswer(inv -> stampId(inv.getArgument(0)));
+
+        service.recordUninstallResult(uninstallCommand(), dummyResult(), submitRequest(0),
+                uninstallDetails("SUCCEEDED_VERIFIED", "ABSENT"), NOW);
+
+        ArgumentCaptor<Map<String, Object>> metadata = ArgumentCaptor.forClass(Map.class);
+        verify(auditService).record(any(), any(), any(), any(), any(), any(), any(),
+                metadata.capture(), any(), any());
+        assertThat(metadata.getValue())
+                .containsEntry("requesterSource", "NOT_DETERMINED")
+                .containsEntry("commandIssuedBy", "bob")
+                .doesNotContainKeys("requestedBy", "approvedBy");
     }
 
     @Test
@@ -440,6 +491,7 @@ class EndpointUninstallAuditServiceTest {
         r.setState(UninstallRequestState.APPROVED); // approved at this stage
         r.setCreatedBy("alice");
         r.setApprovedBy("bob");
+        r.setCommandId(COMMAND_ID);
         r.setCreatedAt(NOW.minusSeconds(60));
         r.setStateUpdatedAt(NOW.minusSeconds(60));
         return r;
@@ -467,6 +519,8 @@ class EndpointUninstallAuditServiceTest {
     private static EndpointCommandResult dummyResult() {
         EndpointCommandResult result = new EndpointCommandResult();
         setField(result, "id", UUID.randomUUID());
+        result.setCommand(new EndpointCommand());
+        result.setResultStatus(CommandResultStatus.SUCCEEDED);
         return result;
     }
 

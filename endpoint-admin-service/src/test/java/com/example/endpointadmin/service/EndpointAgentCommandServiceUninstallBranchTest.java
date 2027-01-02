@@ -38,6 +38,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -95,6 +96,7 @@ class EndpointAgentCommandServiceUninstallBranchTest {
     @Mock private EndpointStartupExposureService startupExposureService;
     @Mock private EndpointAppControlService appControlService;
     @Mock private EndpointCommandSecretService commandSecretService;
+    @Mock private EndpointAuditService auditService;
 
     private EndpointAgentCommandService service;
 
@@ -135,6 +137,11 @@ class EndpointAgentCommandServiceUninstallBranchTest {
                 uninstallPolicy,
                 uninstallAuditService,
                 commandSecretService,
+                auditService,
+                new com.example.endpointadmin.audit.NoOpAuditChainLock(),
+                org.mockito.Mockito.mock(com.example.endpointadmin.repository.EndpointCommandApprovalRepository.class),
+                org.mockito.Mockito.mock(com.example.endpointadmin.repository.EndpointUninstallRequestRepository.class),
+                org.mockito.Mockito.mock(com.example.endpointadmin.repository.EndpointBackupDryrunRequestRepository.class),
                 event -> { },
                 new EndpointAgentCommandMetrics(new SimpleMeterRegistry()),
                 fixed,
@@ -236,6 +243,8 @@ class EndpointAgentCommandServiceUninstallBranchTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> auditUninstall = (Map<String, Object>) auditDetails.get("uninstall");
         assertThat(auditUninstall).containsEntry("authority", "AUTHORITATIVE");
+        // AUDIT-002: the uninstall audit service writes the one result event.
+        verifyNoInteractions(auditService);
     }
 
     @Test
@@ -259,6 +268,8 @@ class EndpointAgentCommandServiceUninstallBranchTest {
                 any(AgentCommandResultRequest.class),
                 /*redactedDetails*/ any(),
                 any(Instant.class));
+        // AUDIT-002: the uninstall audit service writes the one result event.
+        verifyNoInteractions(auditService);
     }
 
     // ─── helpers ─────────────────────────────────────────────────────

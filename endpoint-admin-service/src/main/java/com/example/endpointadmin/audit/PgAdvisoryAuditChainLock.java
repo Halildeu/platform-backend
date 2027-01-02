@@ -34,4 +34,12 @@ public class PgAdvisoryAuditChainLock implements AuditChainLock {
                 .setParameter("key", key)
                 .getSingleResult();
     }
+
+    @Override
+    public void lockDeviceReference(UUID deviceId) {
+        entityManager
+                .createNativeQuery("SELECT 1 FROM {h-schema}endpoint_devices WHERE id = :id FOR KEY SHARE")
+                .setParameter("id", deviceId)
+                .getResultList();
+    }
 }

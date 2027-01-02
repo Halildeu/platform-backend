@@ -1,5 +1,6 @@
 package com.example.endpointadmin.service;
 
+import com.example.endpointadmin.audit.CommandReceiptEvidence;
 import com.example.endpointadmin.dto.v1.agent.AgentCommandResultRequest;
 import com.example.endpointadmin.model.CommandResultStatus;
 import com.example.endpointadmin.model.CommandType;
@@ -193,6 +194,15 @@ public class EndpointUninstallAuditService {
             requestRepository.save(req);
         }
 
+        // AUDIT-002: receipt and result evidence on this event, no second one. The
+        // command names its approver, so the requester comes from the request, if
+        // that request really is the one this command was dispatched for.
+        boolean ownRequest = command.getId().equals(req.getCommandId());
+        CommandReceiptEvidence.Parties parties = CommandReceiptEvidence.Parties.ofRequest(command,
+                ownRequest ? req.getCreatedBy() : null, ownRequest ? req.getApprovedBy() : null);
+        Map<String, Object> auditMetadata = CommandReceiptEvidence.forResult(
+                command, parties, request.claimId(), result, request.startedAt(), request.finishedAt());
+        auditMetadata.putAll(buildAuditMetadata(saved, finalStatusWire));
         auditService.record(
                 tenantId,
                 command.getDevice(),
@@ -201,7 +211,7 @@ public class EndpointUninstallAuditService {
                 ACTION,
                 command.getIssuedBySubject(),
                 command.getIdempotencyKey(),
-                buildAuditMetadata(saved, finalStatusWire),
+                auditMetadata,
                 null,
                 Map.of(
                         "auditId", saved.getId().toString(),
