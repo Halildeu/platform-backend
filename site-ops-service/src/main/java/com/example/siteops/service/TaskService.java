@@ -25,6 +25,9 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class TaskService {
 
+    /** How many pictures showing the work one task can carry. */
+    public static final int MAX_GUIDE_PICTURES = 10;
+
     private final TaskRepository tasks;
     private final PersonDirectory people;
     private final Clock clock;
@@ -158,6 +161,35 @@ public class TaskService {
                 .filter(report -> !report.at().isBefore(filedSince))
                 .map(report -> tasks.insertMessageEvidence(task, report.eventId(), evidence))
                 .orElse(false);
+    }
+
+    /**
+     * Puts pictures on a task that show what is to be done. Anybody the task
+     * belongs to may, for as long as it is open; it changes nothing about
+     * where the task stands.
+     *
+     * @return how many were put on it: a picture already in use and those past
+     *         {@link #MAX_GUIDE_PICTURES} are left out
+     */
+    @Transactional
+    public int addGuidePictures(UUID orgId, UUID taskId, UUID actorId, List<MessageEvidence> pictures, String note) {
+        Task task = tasks.find(orgId, taskId).orElseThrow(() -> new TaskNotFoundException("task not found"));
+        if (task.status().isFinal()) {
+            throw new TaskRuleViolation(TaskRuleViolation.Code.WRONG_STATUS, "task is closed");
+        }
+        boolean party = actorId.equals(task.assignerId()) || actorId.equals(task.assigneeId())
+                || actorId.equals(task.closureApproverId()) || actorId.equals(task.escalatedFromId());
+        if (!party) {
+            throw new TaskRuleViolation(TaskRuleViolation.Code.NOT_ALLOWED, "not a party to the task");
+        }
+        int room = MAX_GUIDE_PICTURES - tasks.countGuidePictures(orgId, taskId);
+        int added = 0;
+        for (MessageEvidence picture : pictures) {
+            if (added < room && tasks.insertGuidePicture(task, actorId, picture, note)) {
+                added++;
+            }
+        }
+        return added;
     }
 
     public LocalDate today() {

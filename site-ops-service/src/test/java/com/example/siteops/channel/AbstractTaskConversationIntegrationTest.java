@@ -204,6 +204,34 @@ abstract class AbstractTaskConversationIntegrationTest {
     }
 
     @Test
+    void whileShowingPicturesIsOffAPictureOnATaskIsToldInWords() throws Exception {
+        Task task = accepted("Perde betonu");
+        long no = task.refNo();
+
+        photo(director, "foto ekle " + no + " çatlak sol köşede");
+
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isEqualTo(1);
+        assertThat(lastTo(director)).isEqualTo("*#" + no + "* işine 1 açıklama fotoğrafı eklendi. "
+                + "Murat Kaya adlı kişiye bildirildi.");
+        assertThat(lastTo(engineer)).isEqualTo("*#" + no + "* işine 1 açıklama fotoğrafı eklendi — Halil Demir\n"
+                + "Perde betonu\nçatlak sol köşede");
+        say(engineer, "foto " + no);
+        assertThat(lastTo(engineer)).isEqualTo("*#" + no
+                + "* için 1 fotoğraf kayıtlı. Fotoğraf gösterme henüz açık değil.");
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM outbound_message WHERE relay_chat_id IS NOT NULL")
+                .query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void aLoosePictureIsAskedWhichTaskItIsForAndWhetherItShowsOrProves() throws Exception {
+        photo(engineer, null);
+
+        assertThat(lastTo(engineer)).isEqualTo("Fotoğraf alındı. Hangi işe ait olduğunu yazın: iş bittiyse "
+                + "*yaptım 12*, yapılacak işi anlatıyorsa *foto ekle 12* (12 yerine iş numarası). "
+                + "Son 30 dakikada gönderdiğiniz fotoğraflar o işe eklenir.");
+    }
+
+    @Test
     void theRestOfAnAlbumJoinsTheReportQuietly() throws Exception {
         Task task = accepted("Perde betonu");
         photo(engineer, "yaptım " + task.refNo());

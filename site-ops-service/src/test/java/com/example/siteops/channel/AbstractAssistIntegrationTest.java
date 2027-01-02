@@ -94,7 +94,8 @@ abstract class AbstractAssistIntegrationTest {
         jdbc.sql("DELETE FROM channel_identity").update();
         jdbc.sql("DELETE FROM support_request WHERE org_id = :org").param("org", ORG).update();
         // What one scenario left waiting on the person named must not answer the next one's command.
-        for (String table : List.of("task_message_evidence", "task_evidence", "task_event", "task")) {
+        for (String table : List.of("task_guide_picture", "task_message_evidence", "task_evidence", "task_event",
+                "task")) {
             jdbc.sql("DELETE FROM " + table + " WHERE org_id = :org").param("org", ORG).update();
         }
         jdbc.sql("UPDATE person SET active = FALSE").update();
@@ -358,6 +359,40 @@ abstract class AbstractAssistIntegrationTest {
     }
 
     @Test
+    void wordsUnderAPictureAreReadAndThePictureGoesWhereTheWriterThenSays() throws Exception {
+        say(director, "iş ver Murat Yıldız: Karot kesimi");
+        long no = jdbc.sql("SELECT MAX(ref_no) FROM task WHERE org_id = :org").param("org", ORG)
+                .query(Long.class).single();
+        reads(new Reading(Reading.Kind.COMMAND, "foto ekle " + no, null));
+
+        photo(director, no + " nolu işe ait foto, bunu koy ki ne yapacağını anlasın");
+
+        ArgumentCaptor<ReadingRequest> asked = ArgumentCaptor.forClass(ReadingRequest.class);
+        verify(reader, times(1)).read(asked.capture());
+        assertThat(asked.getValue().situation()).contains("fotoğrafın açıklaması olarak geldi");
+        assertThat(asked.getValue().message()).isEqualTo(no + " nolu işe ait foto, bunu koy ki ne yapacağını anlasın");
+        assertThat(lastTo(director)).startsWith("Şunu yapmamı mı istiyorsunuz?\n*foto ekle " + no + "*");
+        assertThat(count("task_guide_picture")).isZero();
+
+        say(director, "evet");
+
+        assertThat(count("task_guide_picture")).isEqualTo(1);
+        assertThat(lastTo(director)).startsWith("*#" + no + "* işine 1 açıklama fotoğrafı eklendi.");
+        verify(reader, times(1)).read(any());
+    }
+
+    @Test
+    void aPictureWithoutWordsOrFromSomebodyElseIsNotRead() throws Exception {
+        photo(director, null);
+        assertThat(lastTo(director)).startsWith("Fotoğraf alındı.");
+
+        photo(foreman, "şu köşedeki çatlağa bakın lütfen");
+        assertThat(lastTo(foreman)).startsWith("Fotoğraf alındı.");
+
+        verify(reader, never()).read(any());
+    }
+
+    @Test
     void thanksAndGreetingsAreAnsweredInKindForEverybodyAndNeverRead() throws Exception {
         say(director, "Teşekkür");
         assertThat(lastTo(director)).isEqualTo("Rica ederim, kolay gelsin.");
@@ -441,6 +476,15 @@ abstract class AbstractAssistIntegrationTest {
                     ? Optional.of(new Reading(Reading.Kind.COMMAND, halfDone.group(1) + " " + answer, null))
                     : Optional.empty();
         });
+    }
+
+    private void photo(Person who, String caption) throws Exception {
+        ObjectNode event = envelope(next(), who.phone() + "@c.us", caption);
+        ObjectNode payload = (ObjectNode) event.get("payload");
+        payload.put("hasMedia", true);
+        payload.putObject("media").putNull("url").put("mimetype", "image/jpeg");
+        deliver(event);
+        processor.runOnce();
     }
 
     private void reads(Reading reading) {

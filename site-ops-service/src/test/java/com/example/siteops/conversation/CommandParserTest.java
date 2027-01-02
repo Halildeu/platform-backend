@@ -145,4 +145,24 @@ class CommandParserTest {
         assertThat(parsed.verb()).isEqualTo(Verb.PICTURES);
         assertThat(parsed.refNo()).isEqualTo(refNo);
     }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', nullValues = "-", value = {
+            "foto ekle 2 | 2 | ''", "Fotoğraf ekle 12 çatlak sol köşede | 12 | çatlak sol köşede",
+            "foto koy #3 | 3 | ''", "ek foto 4 | 4 | ''", "resim ekle | - | ''", "FOTO EKLE 7 | 7 | ''"})
+    void puttingAPictureOnATaskTakesTheNumberAndAFewWords(String words, Long refNo, String note) {
+        Parsed parsed = CommandParser.parse(words);
+
+        assertThat(parsed.verb()).isEqualTo(Verb.ATTACH);
+        assertThat(parsed.refNo()).isEqualTo(refNo);
+        assertThat(parsed.rest()).isEqualTo(note);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "foto ekle şuraya bir şey | NONE", "Fotoğraf eklemeyi özellik olarak ekle | NONE",
+            "ek süre 5 cuma | GIVE_TIME", "foto 2 | PICTURES", "ek olarak şunu söyleyeyim | NONE"})
+    void theWordsForPuttingAPictureOnATaskTakeNothingElseWithThem(String words, Verb verb) {
+        assertThat(CommandParser.parse(words).verb()).isEqualTo(verb);
+    }
 }

@@ -36,7 +36,12 @@ final class AssistPrompt {
             the input makes one value clearly the most likely (the writer themself when they give \
             no other name, the only open request, the only waiting task), return the command with \
             that value instead of asking "did you mean …?": the line always shows the command to \
-            the writer, and nothing runs until they say yes.
+            the writer, and nothing runs until they say yes. If the input says the message came \
+            as the caption of a photo ("fotoğrafın açıklaması olarak geldi"), the photo is not shown \
+            to you: "yaptım 12" reports task 12 finished with that photo, "foto ekle 12" puts the \
+            photo on task 12 to show what is to be done (the usual wish of whoever gave the task: \
+            "bu fotoyu 2 nolu işe koy", "2 nolu işe ait foto"). Choose by what the caption says; \
+            when it does not say which, ask.
             - kind "ask": one thing is missing before a command can be formed, or the writer asked \
             something the input itself answers. Put one short, polite Turkish sentence or two in \
             "text" (address the writer as "siz"), saying what you understood and the one thing \
