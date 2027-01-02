@@ -44,6 +44,11 @@ site-ops:
     # default: turning it on keeps what such a number writes (as a request an
     # admin decides on) together with the number. Nothing is ever sent to it.
     accept-unregistered: ${SITE_OPS_REQUESTS_ACCEPT_UNREGISTERED:false}
+    # Telling such a number that its request was opened (with the request's
+    # number), taken up, and solved or closed. Off by default: turning it on
+    # makes the line write to numbers nobody registered. What is sent names
+    # no person and no task. Has no effect without accept-unregistered.
+    answer-unregistered: ${SITE_OPS_REQUESTS_ANSWER_UNREGISTERED:false}
   assist:
     # Sending words the line cannot make sense of to a reader (a language
     # model) that says what the writer wants. Off by default: turning it on

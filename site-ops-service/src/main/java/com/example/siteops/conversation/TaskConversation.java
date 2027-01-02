@@ -152,6 +152,8 @@ public class TaskConversation implements ConversationHandler {
     private final int picturesPerNotice;
     private final RequestStore requests;
     private final boolean acceptUnregistered;
+    /** Whether a number outside the directory hears back about the request it left. */
+    private final boolean answerUnregistered;
     /** The people whose unrecognised words go to a reader; nobody unless named. */
     private final Set<UUID> readFor;
 
@@ -162,11 +164,13 @@ public class TaskConversation implements ConversationHandler {
             @Value("${site-ops.pictures.per-notice:4}") int picturesPerNotice,
             RequestStore requests,
             @Value("${site-ops.requests.accept-unregistered:false}") boolean acceptUnregistered,
+            @Value("${site-ops.requests.answer-unregistered:false}") boolean answerUnregistered,
             @Value("${site-ops.assist.enabled:false}") boolean assistEnabled,
             @Value("${site-ops.assist.persons:}") String assistPersons) {
         this.readFor = assistEnabled ? personIds(assistPersons) : Set.of();
         this.requests = requests;
         this.acceptUnregistered = acceptUnregistered;
+        this.answerUnregistered = acceptUnregistered && answerUnregistered;
         this.showPictures = showPictures;
         this.picturesPerNotice = Math.max(1, picturesPerNotice);
         this.tasks = tasks;
@@ -252,7 +256,8 @@ public class TaskConversation implements ConversationHandler {
             return Optional.empty();
         }
         Outgoing only = results.get(0);
-        boolean askedAgain = only.to() == null && offered.get().equals(only.replyPrefix());
+        boolean askedAgain = only.to() == null && only.chat() == null
+                && offered.get().equals(only.replyPrefix());
         if (!askedAgain && !results.equals(notUnderstood(message.body()))) {
             return Optional.empty();
         }
@@ -601,8 +606,7 @@ public class TaskConversation implements ConversationHandler {
         out.add(decides
                 ? Outgoing.ask("Talep *T" + request.refNo() + "* kaydedildi.\n" + assignHint(request.refNo()),
                         "talep ata " + request.refNo())
-                : Outgoing.reply("Talebiniz *T" + request.refNo() + "* kaydedildi ve yöneticiye iletildi. "
-                        + "Birine verildiğinde haber veririm."));
+                : Outgoing.reply(opened(request.refNo())));
         announce(out, request, sender);
         return out;
     }
@@ -637,7 +641,25 @@ public class TaskConversation implements ConversationHandler {
         SupportRequest request = requests.open(orgId, null, message.chatId(), label, words);
         List<Outgoing> out = new ArrayList<>();
         announce(out, request, null);
+        tellOutsider(out, request, opened(request.refNo()));
         return out;
+    }
+
+    private static String opened(long no) {
+        return "Destek talebiniz açılmıştır. Talep numaranız: *T" + no + "*\n"
+                + "İşleme alındığında ve çözüldüğünde size bilgi verilecektir.";
+    }
+
+    /**
+     * Word to the number a request came from, when that number is nobody in
+     * the directory: the request's own number and how far it has got, and
+     * nothing else — no name, no task, nothing of what goes on inside. A
+     * request is opened, handed on and ended once each, so each is said once.
+     */
+    private void tellOutsider(List<Outgoing> out, SupportRequest request, String text) {
+        if (answerUnregistered && request.requesterPersonId() == null) {
+            out.add(Outgoing.toChat(request.requesterChatId(), text));
+        }
     }
 
     /** Two admins decided on the same request at once; the later one is undone. */
@@ -798,6 +820,8 @@ public class TaskConversation implements ConversationHandler {
             tellPerson(out, sender, request.requesterPersonId(), "Talebiniz *T" + no + "* "
                     + assignee.person().fullName() + " adlı kişiye verildi. Hedef tarih: " + date);
         }
+        tellOutsider(out, request,
+                "Talebiniz *T" + no + "* işleme alındı. Çözüldüğünde size bilgi verilecektir.");
         return out;
     }
 
@@ -820,6 +844,7 @@ public class TaskConversation implements ConversationHandler {
             tellPerson(out, sender, request.requesterPersonId(), "Talebiniz *T" + request.refNo()
                     + "* yönetici tarafından kapatıldı; iş açılmadı — " + sender.fullName());
         }
+        tellOutsider(out, request, "Talebiniz *T" + request.refNo() + "* değerlendirildi ve kapatıldı.");
         return out;
     }
 
@@ -1045,6 +1070,8 @@ public class TaskConversation implements ConversationHandler {
                     if (closing) {
                         tell(out, sender, task.assignerId(), closed, task);
                     }
+                    requests.findByTask(org, task.id()).ifPresent(request -> tellOutsider(out, request,
+                            "Talebiniz *T" + request.refNo() + "* çözüldü. İyi günler dileriz."));
                     requests.findByTask(org, task.id())
                             .filter(request -> request.requesterPersonId() != null)
                             .filter(request -> !request.requesterPersonId().equals(task.assigneeId())
