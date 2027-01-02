@@ -382,6 +382,45 @@ abstract class AbstractAssistIntegrationTest {
     }
 
     @Test
+    void whatIsOpenedFromTheWordsUnderAPictureCarriesThatPicture() throws Exception {
+        reads(new Reading(Reading.Kind.COMMAND, "ncr Murat Yıldız: Kolon paspayı yetersiz", null));
+
+        photo(director, "Murat bu kolonun paspayı yetersiz, ncr açalım");
+
+        assertThat(lastTo(director)).startsWith("Şunu yapmamı mı istiyorsunuz?\n*ncr Murat Yıldız: Kolon paspayı "
+                + "yetersiz*");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+
+        say(director, "evet");
+
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+        long no = jdbc.sql("SELECT MAX(ref_no) FROM task WHERE org_id = :org").param("org", ORG)
+                .query(Long.class).single();
+        assertThat(lastTo(director)).isEqualTo("NCR *#" + no + "* açıldı → Murat Yıldız\nKolon paspayı yetersiz\n"
+                + "Fotoğraf işe eklendi.");
+        assertThat(count("task_guide_picture WHERE org_id = '" + ORG + "'")).isEqualTo(1);
+        assertThat(jdbc.sql("""
+                SELECT COUNT(*) FROM task_guide_picture g JOIN inbound_message m
+                    ON m.provider_message_id = g.provider_message_id
+                 WHERE g.org_id = :org AND m.has_media = TRUE AND m.body LIKE 'Murat bu kolonun%'
+                """).param("org", ORG).query(Long.class).single()).isEqualTo(1);
+    }
+
+    @Test
+    void anOfferThatCameFromPlainWordsCarriesNoPictureSentBeforeIt() throws Exception {
+        // A loose picture, then words that have nothing to do with it.
+        photo(director, null);
+        reads(new Reading(Reading.Kind.COMMAND, "iş ver Murat Yıldız: Karot kesimi", null));
+        say(director, "Murat karot kesimini yapsın");
+
+        say(director, "evet");
+
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+        assertThat(lastTo(director)).doesNotContain("Fotoğraf");
+        assertThat(count("task_guide_picture WHERE org_id = '" + ORG + "'")).isZero();
+    }
+
+    @Test
     void aPictureWithoutWordsOrFromSomebodyElseIsNotRead() throws Exception {
         photo(director, null);
         assertThat(lastTo(director)).startsWith("Fotoğraf alındı.");

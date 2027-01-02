@@ -389,6 +389,7 @@ public class TaskConversation implements ConversationHandler {
             return say(NOTHING_DONE);
         }
         Parsed parsed = offered.map(prefix -> CommandParser.parseUnder(prefix, message.body())).orElse(typed);
+        InboundMessage opening = withOfferedPicture(sender, message, offered, parsed.verb());
         return switch (parsed.verb()) {
             case LIST_MINE -> List.of(Outgoing.reply(summary(sender) + waitingRequests(sender)));
             case HELP -> List.of(Outgoing.reply(HELP));
@@ -397,9 +398,9 @@ public class TaskConversation implements ConversationHandler {
             case LIST_GIVEN -> List.of(Outgoing.reply(given(sender)));
             case LIST_NCR -> List.of(Outgoing.reply(openOfKind(sender, TaskKind.NCR)));
             case LIST_OBSERVATIONS -> List.of(Outgoing.reply(openOfKind(sender, TaskKind.OBSERVATION)));
-            case OPEN_NCR -> guarded(null, () -> assign(sender, message, parsed.rest(), null, TaskKind.NCR));
+            case OPEN_NCR -> guarded(null, () -> assign(sender, opening, parsed.rest(), null, TaskKind.NCR));
             case OPEN_OBSERVATION ->
-                    guarded(null, () -> assign(sender, message, parsed.rest(), null, TaskKind.OBSERVATION));
+                    guarded(null, () -> assign(sender, opening, parsed.rest(), null, TaskKind.OBSERVATION));
             case ADD_PERSON -> guarded(null, () -> addPerson(sender, parsed.rest()));
             case NEW_REQUEST -> guarded(null, () -> newRequest(sender, message, parsed.rest()));
             case LIST_REQUESTS -> listRequests(sender);
@@ -413,9 +414,32 @@ public class TaskConversation implements ConversationHandler {
                         ? List.of(Outgoing.reply(VOICE_NOT_READ))
                         : photoWithoutCommand(sender, message);
             }
-            case ASSIGN -> guarded(null, () -> assign(sender, message, parsed.rest()));
+            case ASSIGN -> guarded(null, () -> assign(sender, opening, parsed.rest()));
+            case LINKED -> onTask(sender, opening, parsed);
             default -> onTask(sender, message, parsed);
         };
+    }
+
+    private static final Set<Verb> OPENS = Set.of(Verb.ASSIGN, Verb.LINKED, Verb.OPEN_NCR, Verb.OPEN_OBSERVATION);
+
+    /**
+     * A command that opens something, offered after reading the words under a
+     * picture and now agreed to: the picture those words stood under comes
+     * along, as if the command itself had been written there. The yes carries
+     * no picture of its own; anything else is left exactly as it came.
+     */
+    private InboundMessage withOfferedPicture(Person sender, InboundMessage message, Optional<String> offered,
+            Verb verb) {
+        if (message.hasMedia() || !OPENS.contains(verb) || offered.isEmpty()
+                || !offered.get().endsWith(CommandParser.YES_ONLY)) {
+            return message;
+        }
+        return outbound.findMessageBehindOffer(sender.orgId(), sender.id(), offered.get())
+                .flatMap(read -> inbound.findPictureOf(sender.orgId(), sender.id(), read))
+                .map(picture -> new InboundMessage(message.id(), picture.providerMessageId(), message.chatId(),
+                        message.body(), null, picture.mimeType(), message.replyToProviderId(), true,
+                        message.attempts()))
+                .orElse(message);
     }
 
     // ---------- what is waiting on a person ----------
