@@ -319,6 +319,30 @@ abstract class AbstractTaskServiceIntegrationTest {
     }
 
     @Test
+    void oneMessageIsEitherProofOfAReportOrAPictureOfTheWorkNeverBoth() {
+        Task task = service.assign(org, TaskKind.TASK, "Perde betonu", null, director.id(), engineer.id(), null);
+        service.apply(org, task.id(), new TaskCommand.Accept(engineer.id(), due));
+        String id = UUID.randomUUID().toString();
+        MessageEvidence proof = new MessageEvidence("WHATSAPP", "false_x_" + id, "image/jpeg");
+        MessageEvidence shown = new MessageEvidence("WHATSAPP", "false_y_" + id, "image/jpeg");
+
+        assertThat(service.addGuidePictures(org, task.id(), director.id(), List.of(shown), "sol köşe")).isEqualTo(1);
+        // The same message again shows nothing new.
+        assertThat(service.addGuidePictures(org, task.id(), engineer.id(), List.of(shown), null)).isZero();
+
+        service.reportDoneWithMessages(org, task.id(), engineer.id(), List.of(proof));
+        assertThat(service.addGuidePictures(org, task.id(), director.id(), List.of(proof), null)).isZero();
+
+        assertThat(tasks.countGuidePictures(org, task.id())).isEqualTo(1);
+        assertThat(tasks.countEvidence(org, task.id())).isEqualTo(1);
+        // Somebody the task does not belong to, and a task from another site, are refused.
+        assertThatThrownBy(() -> service.addGuidePictures(org, task.id(), foreman.id(), List.of(shown), null))
+                .isInstanceOf(TaskRuleViolation.class);
+        assertThatThrownBy(() -> service.addGuidePictures(UUID.randomUUID(), task.id(), director.id(),
+                List.of(shown), null)).isInstanceOf(TaskNotFoundException.class);
+    }
+
+    @Test
     void grantingMoreTimeCannotShortenTheDate() {
         Task task = service.assign(org, TaskKind.TASK, "Çatı izolasyonu", null,
                 director.id(), foreman.id(), null);

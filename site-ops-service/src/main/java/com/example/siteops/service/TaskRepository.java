@@ -157,6 +157,20 @@ public class TaskRepository {
                 .list();
     }
 
+    /** Tasks this person handed out that stand in one of the given states, oldest number first. */
+    public List<Task> findGivenBy(UUID orgId, UUID assignerId, Collection<TaskStatus> statuses) {
+        return jdbc.sql("SELECT " + COLUMNS + """
+                 FROM task
+                WHERE org_id = :orgId AND assigner_id = :personId AND status IN (:statuses)
+                ORDER BY ref_no
+                """)
+                .param("orgId", orgId)
+                .param("personId", assignerId)
+                .param("statuses", statuses.stream().map(Enum::name).toList())
+                .query(TaskRepository::map)
+                .list();
+    }
+
     /** Everybody with something waiting on them, for the morning summary. */
     public List<UUID> findPeopleWithOpenWork(UUID orgId) {
         return jdbc.sql("""
@@ -230,6 +244,50 @@ public class TaskRepository {
                 .param("channel", evidence.channel())
                 .param("providerMessageId", evidence.providerMessageId())
                 .param("mimeType", evidence.mimeType())
+                .param("now", OffsetDateTime.now(clock))
+                .update() == 1;
+    }
+
+    /** How many pictures were put on the task to show what is to be done. */
+    public int countGuidePictures(UUID orgId, UUID taskId) {
+        return jdbc.sql("SELECT COUNT(*) FROM task_guide_picture WHERE org_id = :orgId AND task_id = :taskId")
+                .param("orgId", orgId)
+                .param("taskId", taskId)
+                .query(Integer.class)
+                .single();
+    }
+
+    /**
+     * Puts a chat message's picture on a task as a picture that shows the work.
+     *
+     * @return false when that message is on this task already, or backs a report
+     */
+    boolean insertGuidePicture(Task task, UUID addedBy, MessageEvidence picture, String note) {
+        boolean backsAReport = jdbc.sql("""
+                SELECT COUNT(*) FROM task_message_evidence
+                 WHERE channel = :channel AND provider_message_id = :providerMessageId
+                """)
+                .param("channel", picture.channel())
+                .param("providerMessageId", picture.providerMessageId())
+                .query(Integer.class)
+                .single() > 0;
+        if (backsAReport) {
+            return false;
+        }
+        return jdbc.sql("""
+                INSERT INTO task_guide_picture (id, org_id, task_id, added_by, channel,
+                                                provider_message_id, mime_type, note, created_at)
+                VALUES (:id, :orgId, :taskId, :addedBy, :channel, :providerMessageId, :mimeType, :note, :now)
+                ON CONFLICT DO NOTHING
+                """)
+                .param("id", UUID.randomUUID())
+                .param("orgId", task.orgId())
+                .param("taskId", task.id())
+                .param("addedBy", addedBy)
+                .param("channel", picture.channel())
+                .param("providerMessageId", picture.providerMessageId())
+                .param("mimeType", picture.mimeType())
+                .param("note", note)
                 .param("now", OffsetDateTime.now(clock))
                 .update() == 1;
     }

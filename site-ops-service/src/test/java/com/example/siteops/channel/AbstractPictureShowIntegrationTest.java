@@ -212,6 +212,142 @@ abstract class AbstractPictureShowIntegrationTest {
                 """).query(String.class).single()).isEqualTo("PENDING|1");
     }
 
+    // ---------- a picture that shows the work ----------
+
+    @Test
+    void aPictureThatShowsTheWorkGoesOnTheTaskAndToWhoeverHoldsIt() throws Exception {
+        Task task = accepted(null);
+        long no = task.refNo();
+
+        String photo = photo(director, "foto ekle " + no + " çatlak sol köşede");
+
+        assertThat(queuedFor(director)).containsExactly(
+                "text|*#" + no + "* işine 1 açıklama fotoğrafı eklendi. Murat Kaya adlı kişiye gönderildi.");
+        assertThat(queuedFor(engineer)).containsExactly(
+                "picture of " + photo + " in " + chat(director) + "|*#" + no + "* açıklama fotoğrafı — Halil Demir");
+        assertThat(jdbc.sql("SELECT body FROM outbound_message WHERE person_id = :p").param("p", engineer.id())
+                .query(String.class).single())
+                .isEqualTo("*#" + no + "* açıklama fotoğrafı — Halil Demir\nPerde betonu\nçatlak sol köşede");
+        // It says nothing about where the task stands.
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ACCEPTED);
+        assertThat(taskRepository.countEvidence(ORG, task.id())).isZero();
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isEqualTo(1);
+
+        when(gateway.fetchPicture(new PictureRef(chat(director), photo))).thenReturn(Optional.of(JPEG));
+        sender.runOnce();
+        verify(gateway).sendPicture(chat(engineer), JPEG,
+                "*#" + no + "* açıklama fotoğrafı — Halil Demir\nPerde betonu\nçatlak sol köşede");
+    }
+
+    @Test
+    void aPictureThatShowsTheWorkNeverProvesItDone() throws Exception {
+        Task task = accepted(null);
+        long no = task.refNo();
+
+        // The holder shows what they found; whoever gave the task sees it.
+        String photo = photo(engineer, "foto ekle " + no);
+        assertThat(pictureLines(director)).containsExactly(
+                "picture of " + photo + " in " + chat(engineer) + "|*#" + no + "* açıklama fotoğrafı — Murat Kaya");
+
+        say(engineer, "yaptım " + no);
+
+        assertThat(reload(task).status()).isEqualTo(TaskStatus.ACCEPTED);
+        assertThat(taskRepository.countEvidence(ORG, task.id())).isZero();
+        assertThat(queuedFor(engineer)).last().asString().contains("fotoğraf gerekli");
+    }
+
+    @Test
+    void picturesSentJustBeforeTheWordsGoOnTogetherAndAreShownBeforeTheReport() throws Exception {
+        Task task = accepted(null);
+        long no = task.refNo();
+        String first = photo(director, null);
+        String second = photo(director, null);
+
+        say(director, "foto ekle " + no);
+
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isEqualTo(2);
+        assertThat(pictureLines(engineer)).containsExactly(
+                "picture of " + first + " in " + chat(director) + "|*#" + no + "* açıklama fotoğrafı 1/2 — Halil Demir",
+                "picture of " + second + " in " + chat(director) + "|*#" + no + "* açıklama fotoğrafı 2/2 — Halil Demir");
+        // Said once more, there is nothing left to put on it.
+        say(director, "foto ekle " + no);
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isEqualTo(2);
+        assertThat(queuedFor(director)).last().asString().contains("fotoğraf gerekli");
+
+        String done = photo(engineer, "yaptım " + no);
+        jdbc.sql("DELETE FROM outbound_message").update();
+        say(director, "foto " + no);
+
+        assertThat(queuedFor(director)).containsExactly(
+                "picture of " + first + " in " + chat(director) + "|*#" + no + "* açıklama fotoğrafı 1/2",
+                "picture of " + second + " in " + chat(director) + "|*#" + no + "* açıklama fotoğrafı 2/2",
+                "picture of " + done + " in " + chat(engineer) + "|*#" + no + "* fotoğraf 1/1");
+    }
+
+    @Test
+    void aTaskGivenUnderAPictureCarriesThatPicture() throws Exception {
+        String photo = photo(director, "iş ver Murat Kaya: Çatlak onarımı");
+
+        long no = jdbc.sql("SELECT MAX(ref_no) FROM task WHERE org_id = :org").param("org", ORG)
+                .query(Long.class).single();
+        Task task = taskRepository.findByRefNo(ORG, no).orElseThrow();
+        assertThat(task.title()).isEqualTo("Çatlak onarımı");
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isEqualTo(1);
+        assertThat(jdbc.sql("SELECT body FROM outbound_message WHERE person_id = :p").param("p", director.id())
+                .query(String.class).single()).endsWith("Fotoğraf işe eklendi.");
+        assertThat(queuedFor(engineer)).containsExactly(
+                "text|Yeni iş *#" + no + "*: Çatlak onarımı",
+                "picture of " + photo + " in " + chat(director) + "|*#" + no + "* açıklama fotoğrafı — Halil Demir");
+    }
+
+    @Test
+    void onlyThePeopleOnAnOpenTaskPutPicturesOnItAndOnlyPictures() throws Exception {
+        Task task = accepted(null);
+        long no = task.refNo();
+
+        photo(quality, "foto ekle " + no);
+        assertThat(queuedFor(quality)).containsExactly("text|*#" + no + "* Bu işlemi bu işte siz yapamazsınız.");
+
+        ObjectNode file = envelope("M" + sequence.incrementAndGet(), chat(director), "foto ekle " + no);
+        ((ObjectNode) file.get("payload")).put("hasMedia", true);
+        ((ObjectNode) file.get("payload")).putObject("media").putNull("url").put("mimetype", "application/pdf");
+        deliver(file);
+        processor.runOnce();
+        assertThat(queuedFor(director)).containsExactly("text|*#" + no + "* işine yalnız fotoğraf eklenebilir.");
+
+        jdbc.sql("UPDATE task SET status = 'CANCELLED' WHERE id = :id").param("id", task.id()).update();
+        photo(director, "foto ekle " + no);
+        assertThat(queuedFor(director)).last().asString()
+                .isEqualTo("text|*#" + no + "* Bu iş şu an bu işleme uygun durumda değil.");
+
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isZero();
+        assertThat(pictureLines(engineer)).isEmpty();
+    }
+
+    @Test
+    void aTaskCarriesOnlySoManyPicturesAndAPictureAnswersTheQuestionForOne() throws Exception {
+        Task task = accepted(null);
+        long no = task.refNo();
+
+        // Asked for a picture, the picture alone is the answer.
+        say(director, "foto ekle " + no);
+        assertThat(queuedFor(director)).containsExactly("text|*#" + no + "* için fotoğraf gerekli. Fotoğrafı bu mesaja "
+                + "yanıt olarak gönderin; ya da gönderirken açıklamasına *foto ekle " + no + "* yazın.");
+        photo(director, null);
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isEqualTo(1);
+
+        for (int i = 0; i < TaskService.MAX_GUIDE_PICTURES - 1; i++) {
+            photo(director, "foto ekle " + no);
+        }
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isEqualTo(TaskService.MAX_GUIDE_PICTURES);
+
+        photo(director, "foto ekle " + no);
+
+        assertThat(taskRepository.countGuidePictures(ORG, task.id())).isEqualTo(TaskService.MAX_GUIDE_PICTURES);
+        assertThat(queuedFor(director)).last().asString().isEqualTo("text|*#" + no + "* işinde en fazla "
+                + TaskService.MAX_GUIDE_PICTURES + " açıklama fotoğrafı olabilir.");
+    }
+
     // ---------- helpers ----------
 
     private Person person(String name, UUID managerId) {

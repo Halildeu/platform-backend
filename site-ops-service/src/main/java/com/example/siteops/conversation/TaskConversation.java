@@ -66,6 +66,8 @@ public class TaskConversation implements ConversationHandler {
     private static final int MAX_NAME = 100;
     /** The most pictures one "foto" request is answered with. */
     private static final int MAX_PICTURES_ON_REQUEST = 10;
+    /** The words that can go with a picture that shows the work. */
+    private static final int MAX_GUIDE_NOTE = 180;
     private static final int MAX_TITLE = 300;
     private static final Pattern TRAILING_APPROVER =
             Pattern.compile("(?is)^(.*?)[\\s,;]+onay\\s*:\\s*(.+)$");
@@ -125,13 +127,14 @@ public class TaskConversation implements ConversationHandler {
     static final String HELP = """
             Kullanabileceğiniz komutlar:
             *işlerim* — üzerinizdeki ve onayınızı bekleyen işler
-            *iş ver Ad Soyad: iş tanımı* — birine iş verir
+            *iş ver Ad Soyad: iş tanımı* — birine iş verir; bir fotoğrafın açıklamasına yazarsanız fotoğraf işe eklenir
             *kabul 12 yarın* — işi kabul eder, termin verir (yarın, cuma, 3 gün, 15.01)
             *ret 12* — işi reddeder
             *devret 12* — işi üst amirinize devreder
             *destek 12 Ad Soyad* — işi, destek istediğiniz kişiye iletir (listede kayıtlı herkes olabilir)
             *yaptım 12* — fotoğrafla birlikte, işi tamamlandı bildirir
-            *foto 12* — işin son bildirimindeki fotoğrafları gösterir
+            *foto ekle 12* — fotoğrafla birlikte, işi anlatan (yapılacak yeri, sorunu gösteren) fotoğrafı işe ekler
+            *foto 12* — işin açıklama fotoğraflarını ve son bildirimindeki fotoğrafları gösterir
             *onay 12* — tamamlanan işi onaylar
             *iade 12* — tamamlanan işi düzeltme için geri gönderir
             Size devredilen iş için: *üstlen 12 cuma*, *aktar 12 Ad Soyad*, *süre 12 20.01*
@@ -140,6 +143,12 @@ public class TaskConversation implements ConversationHandler {
             *talep 2. kat asansörü çalışmıyor* — bir sorunu ya da isteği yöneticiye iletir
             Bir iş mesajını yanıtlayarak yazarsanız numara gerekmez.
             Komut yazmadan, mesaj yanıtlayarak kullanmak için: *menü*""";
+
+    /** What a reader is told about words that came under a picture. */
+    static final String UNDER_PICTURE = "\nBu yazı bir fotoğrafın açıklaması olarak geldi; fotoğrafın kendisi "
+            + "size gösterilmez. Yazan o fotoğrafı bir işe koymak istiyor olabilir: fotoğraf işin bittiğini "
+            + "gösteriyorsa *yaptım 12*, yapılacak işi anlatıyor ya da yol gösteriyorsa *foto ekle 12* "
+            + "(12 yerine iş numarası).";
 
     private final TaskRepository tasks;
     private final TaskService taskService;
@@ -203,12 +212,14 @@ public class TaskConversation implements ConversationHandler {
      */
     @Override
     public Optional<ReadingRequest> wantsReading(Person sender, InboundMessage message) {
-        if (!readFor.contains(sender.id()) || message.hasMedia()) {
+        // The words under a picture are read too; the picture itself never leaves.
+        boolean underPicture = message.hasMedia() && isPicture(message.mediaMime());
+        if (!readFor.contains(sender.id()) || (message.hasMedia() && !underPicture)) {
             return Optional.empty();
         }
         String body = message.body() == null ? "" : message.body().strip();
         if (body.length() < 2 || body.length() > MAX_READ || CommandParser.parse(body).verb() != Verb.NONE
-                || CommandParser.courtesy(body).isPresent()) {
+                || (!underPicture && CommandParser.courtesy(body).isPresent())) {
             return Optional.empty();
         }
         boolean quoted = message.replyToProviderId() != null && !message.replyToProviderId().isBlank();
@@ -220,7 +231,7 @@ public class TaskConversation implements ConversationHandler {
             // An answer to something asked: the rules take it first (see stalledOn).
             return Optional.empty();
         }
-        return Optional.of(readingRequest(sender, message, body, null));
+        return Optional.of(readingRequest(sender, message, body, underPicture ? UNDER_PICTURE : null));
     }
 
     /**
@@ -386,7 +397,7 @@ public class TaskConversation implements ConversationHandler {
                         ? List.of(Outgoing.reply(VOICE_NOT_READ))
                         : photoWithoutCommand(sender, message);
             }
-            case ASSIGN -> guarded(null, () -> assign(sender, parsed.rest()));
+            case ASSIGN -> guarded(null, () -> assign(sender, message, parsed.rest()));
             default -> onTask(sender, message, parsed);
         };
     }
@@ -859,7 +870,7 @@ public class TaskConversation implements ConversationHandler {
 
     // ---------- handing out ----------
 
-    private List<Outgoing> assign(Person sender, String rest) {
+    private List<Outgoing> assign(Person sender, InboundMessage message, String rest) {
         int colon = rest.indexOf(':');
         if (colon < 1 || colon == rest.length() - 1) {
             return ask("Şöyle yazın: *iş ver Ad Soyad: iş tanımı*\n"
@@ -903,12 +914,27 @@ public class TaskConversation implements ConversationHandler {
         if (assignee.person().id().equals(sender.id())) {
             opened += "\nTermin için: *kabul " + task.refNo() + " yarın*";
         }
+        // Written under a picture: the picture shows the work and goes on the task.
+        boolean pictured = message.hasMedia() && isPicture(message.mediaMime())
+                && taskService.addGuidePictures(sender.orgId(), task.id(), sender.id(),
+                        List.of(evidence(message.providerMessageId(), message.mediaMime())), null) == 1;
+        if (pictured) {
+            opened += "\nFotoğraf işe eklendi.";
+        }
         out.add(Outgoing.reply(opened, task.id()));
         // Answering the notice with only a date accepts the task.
         people.find(sender.orgId(), assignee.person().id()).filter(Person::active)
                 .filter(person -> !person.id().equals(sender.id()))
-                .ifPresent(person -> out.add(new Outgoing(person, newTask(task, sender.fullName()), task.id(),
-                        null, null, "kabul " + task.refNo())));
+                .ifPresent(person -> {
+                    out.add(new Outgoing(person, newTask(task, sender.fullName())
+                            + (pictured && !showPictures ? "\nİşe 1 açıklama fotoğrafı eklendi." : ""), task.id(),
+                            null, null, "kabul " + task.refNo()));
+                    if (pictured && showPictures) {
+                        out.add(Outgoing.picture(person, "*#" + task.refNo() + "* açıklama fotoğrafı — "
+                                + sender.fullName(), task.id(),
+                                new PictureRef(message.chatId(), message.providerMessageId())));
+                    }
+                });
         return out;
     }
 
@@ -1102,20 +1128,73 @@ public class TaskConversation implements ConversationHandler {
                 if (!isParty(sender, task)) {
                     return say("*#" + no + "* " + Texts.refusal(TaskRuleViolation.Code.NOT_ALLOWED));
                 }
+                // What shows the work comes first, then what was reported as done.
+                List<InboundStore.GuidePicture> guides = inbound.findGuidePictures(org, task.id());
                 List<PictureRef> pictures = inbound.findReportPictures(org, task.id());
-                if (pictures.isEmpty()) {
+                int all = guides.size() + pictures.size();
+                if (all == 0) {
                     return say("*#" + no + "* için gösterilecek fotoğraf yok.");
                 }
                 if (!showPictures) {
-                    return say("*#" + no + "* için " + pictures.size()
-                            + " fotoğraf kayıtlı. Fotoğraf gösterme henüz açık değil.");
+                    return say("*#" + no + "* için " + all + " fotoğraf kayıtlı. Fotoğraf gösterme henüz açık değil.");
                 }
-                int shown = Math.min(pictures.size(), MAX_PICTURES_ON_REQUEST);
+                int shown = Math.min(all, MAX_PICTURES_ON_REQUEST);
                 for (int i = 0; i < shown; i++) {
-                    String caption = "*#" + no + "* fotoğraf " + (i + 1) + "/" + pictures.size()
-                            + (i == shown - 1 && shown < pictures.size()
-                                    ? " — en fazla " + MAX_PICTURES_ON_REQUEST + " fotoğraf gösterilir" : "");
-                    out.add(Outgoing.picture(null, caption, task.id(), pictures.get(i)));
+                    boolean guide = i < guides.size();
+                    String caption = guide
+                            ? guideCaption(no, i + 1, guides.size(), null, guides.get(i).note())
+                            : "*#" + no + "* fotoğraf " + (i + 1 - guides.size()) + "/" + pictures.size();
+                    if (i == shown - 1 && shown < all) {
+                        caption += "\nEn fazla " + MAX_PICTURES_ON_REQUEST + " fotoğraf gösterilir.";
+                    }
+                    out.add(Outgoing.picture(null, caption, task.id(),
+                            guide ? guides.get(i).picture() : pictures.get(i - guides.size())));
+                }
+            }
+            case ATTACH -> {
+                List<MessageEvidence> pictures = new ArrayList<>();
+                if (message.hasMedia() && !isVoice(message.mediaMime())) {
+                    if (!isPicture(message.mediaMime())) {
+                        return say("*#" + no + "* işine yalnız fotoğraf eklenebilir.");
+                    }
+                    pictures.add(evidence(message.providerMessageId(), message.mediaMime()));
+                }
+                inbound.findUnusedMedia(org, sender.id(), clock.instant().minus(PHOTO_BEFORE_REPORT)).stream()
+                        .filter(media -> isPicture(media.mimeType()))
+                        .forEach(media -> pictures.add(evidence(media.providerMessageId(), media.mimeType())));
+                if (pictures.isEmpty()) {
+                    return ask("*#" + no + "* için fotoğraf gerekli. Fotoğrafı bu mesaja yanıt olarak gönderin; "
+                            + "ya da gönderirken açıklamasına *foto ekle " + no + "* yazın.", "foto ekle " + no);
+                }
+                String note = rest == null || rest.isBlank() ? null : shorten(rest, MAX_GUIDE_NOTE);
+                int before = tasks.countGuidePictures(org, task.id());
+                int added = taskService.addGuidePictures(org, task.id(), sender.id(), pictures, note);
+                if (added == 0) {
+                    return say(before >= TaskService.MAX_GUIDE_PICTURES
+                            ? "*#" + no + "* işinde en fazla " + TaskService.MAX_GUIDE_PICTURES
+                                    + " açıklama fotoğrafı olabilir."
+                            : "*#" + no + "* — bu fotoğraf zaten bir işe bağlı.");
+                }
+                // Whoever is on the other side of the task sees it: the holder, or the one who gave it.
+                UUID otherSide = sender.id().equals(task.assigneeId()) ? task.assignerId() : task.assigneeId();
+                Optional<Person> other = otherSide == null || otherSide.equals(sender.id()) ? Optional.empty()
+                        : people.find(org, otherSide).filter(Person::active);
+                out.add(Outgoing.reply("*#" + no + "* işine " + added + " açıklama fotoğrafı eklendi."
+                        + other.map(person -> " " + person.fullName() + " adlı kişiye "
+                                + (showPictures ? "gönderildi." : "bildirildi.")).orElse(""), task.id()));
+                if (other.isPresent() && showPictures) {
+                    List<InboundStore.GuidePicture> guides = inbound.findGuidePictures(org, task.id());
+                    List<InboundStore.GuidePicture> fresh = guides.subList(Math.max(0, guides.size() - added),
+                            guides.size());
+                    for (int i = 0; i < fresh.size(); i++) {
+                        out.add(Outgoing.picture(other.get(), guideCaption(no, i + 1, fresh.size(),
+                                sender.fullName() + (i == 0 ? "\n" + task.title() : ""), fresh.get(i).note()),
+                                task.id(), fresh.get(i).picture()));
+                    }
+                } else {
+                    other.ifPresent(person -> out.add(Outgoing.to(person, "*#" + no + "* işine " + added
+                            + " açıklama fotoğrafı eklendi — " + sender.fullName() + "\n" + task.title()
+                            + (note == null ? "" : "\n" + note), task.id())));
                 }
             }
             case SEND_BACK -> {
@@ -1233,9 +1312,21 @@ public class TaskConversation implements ConversationHandler {
         }
         long window = clock.instant().getEpochSecond() / PHOTO_AFTER_REPORT.toSeconds();
         return List.of(new Outgoing(null,
-                "Fotoğraf alındı. Hangi işe ait olduğunu yazın: *yaptım 12* (12 yerine iş numarası). "
+"Fotoğraf alındı. Hangi işe ait olduğunu yazın: iş bittiyse *yaptım 12*, yapılacak işi "
+                        + "anlatıyorsa *foto ekle 12* (12 yerine iş numarası). "
                         + "Son " + PHOTO_BEFORE_REPORT.toMinutes() + " dakikada gönderdiğiniz fotoğraflar o işe eklenir.",
                 null, "photo-hint:" + sender.id() + ":" + window));
+    }
+
+    /** The line under a picture that shows the work. */
+    private static String guideCaption(long no, int index, int of, String from, String note) {
+        return "*#" + no + "* açıklama fotoğrafı" + (of > 1 ? " " + index + "/" + of : "")
+                + (from == null ? "" : " — " + from) + (note == null || note.isBlank() ? "" : "\n" + note);
+    }
+
+    /** Something to look at: a photo, or a picture the gateway gave no type for. */
+    static boolean isPicture(String mimeType) {
+        return mimeType == null || mimeType.toLowerCase(java.util.Locale.ROOT).startsWith("image/");
     }
 
     /** A voice note is something said, not something shown: it is never evidence of finished work. */
@@ -1296,6 +1387,13 @@ public class TaskConversation implements ConversationHandler {
                 yield all;
             }
             case TAKE_OVER, GIVE_TIME -> tasks.findHeldBy(org, me, List.of(TaskStatus.ESCALATED));
+            case ATTACH -> {
+                // Open work this person gave or holds.
+                java.util.Map<UUID, Task> open = new java.util.LinkedHashMap<>();
+                tasks.findGivenBy(org, me, OPEN_FOR_HOLDER).forEach(task -> open.put(task.id(), task));
+                tasks.findHeldBy(org, me, OPEN_FOR_HOLDER).forEach(task -> open.putIfAbsent(task.id(), task));
+                yield open.values().stream().sorted(java.util.Comparator.comparingLong(Task::refNo)).toList();
+            }
             case REASSIGN -> {
                 List<Task> all = new ArrayList<>(tasks.findHeldBy(org, me, List.of(TaskStatus.ESCALATED)));
                 all.addAll(tasks.findDeclinedAssignedBy(org, me));
@@ -1426,6 +1524,7 @@ public class TaskConversation implements ConversationHandler {
             case REASSIGN -> "aktar";
             case CANCEL -> "iptal";
             case PICTURES -> "foto";
+            case ATTACH -> "foto ekle";
             default -> "devret";
         };
     }

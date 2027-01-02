@@ -13,7 +13,7 @@ final class CommandParser {
 
     enum Verb {
         LIST_MINE, HELP, ASSIGN, ACCEPT, DECLINE, HAND_UP, ASK_SUPPORT, DONE, APPROVE, SEND_BACK,
-        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES,
+        TAKE_OVER, GIVE_TIME, REASSIGN, CANCEL, PICTURES, ATTACH,
         MENU, LIST_PEOPLE, ADD_PERSON,
         NEW_REQUEST, LIST_REQUESTS, ASSIGN_REQUEST, DISMISS_REQUEST, NONE
     }
@@ -82,7 +82,13 @@ final class CommandParser {
             Map.entry("talep kapat", Verb.DISMISS_REQUEST),
             Map.entry("foto", Verb.PICTURES), Map.entry("fotograf", Verb.PICTURES),
             Map.entry("fotograflar", Verb.PICTURES), Map.entry("resim", Verb.PICTURES),
-            Map.entry("resimler", Verb.PICTURES));
+            Map.entry("resimler", Verb.PICTURES),
+            // Two words on purpose: a sentence seldom begins with both.
+            Map.entry("foto ekle", Verb.ATTACH), Map.entry("fotograf ekle", Verb.ATTACH),
+            Map.entry("resim ekle", Verb.ATTACH), Map.entry("foto koy", Verb.ATTACH),
+            Map.entry("fotograf koy", Verb.ATTACH), Map.entry("ek foto", Verb.ATTACH),
+            Map.entry("ek fotograf", Verb.ATTACH), Map.entry("aciklama foto", Verb.ATTACH),
+            Map.entry("aciklama fotografi", Verb.ATTACH));
 
     private CommandParser() {
     }
@@ -134,9 +140,10 @@ final class CommandParser {
             }
         }
         String rest = restAfter(body.strip(), used);
-        if (verb == Verb.PICTURES && refNo == null && !rest.isEmpty()) {
-            // "foto" takes a task number and nothing else: a sentence that merely
-            // begins with the word ("Fotoğraf eklemeyi …") is not that command.
+        if ((verb == Verb.PICTURES || verb == Verb.ATTACH) && refNo == null && !rest.isEmpty()) {
+            // "foto" takes a task number and nothing else, "foto ekle" a number
+            // and then a few words: a sentence that merely begins with the word
+            // ("Fotoğraf eklemeyi …") is not that command.
             return new Parsed(Verb.NONE, null, body.strip());
         }
         return new Parsed(verb, refNo, rest);

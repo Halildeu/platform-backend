@@ -118,7 +118,7 @@ public class InboundStore {
                 .update() == 1;
     }
 
-    /** A photo or file a person sent that does not back any report yet. */
+    /** A photo or file a person sent that neither backs a report nor shows a task yet. */
     public record UnusedMedia(String providerMessageId, String mimeType) {
     }
 
@@ -136,6 +136,9 @@ public class InboundStore {
                    AND NOT EXISTS (SELECT 1 FROM task_message_evidence e
                                     WHERE e.channel = m.channel
                                       AND e.provider_message_id = m.provider_message_id)
+                   AND NOT EXISTS (SELECT 1 FROM task_guide_picture g
+                                    WHERE g.channel = m.channel
+                                      AND g.provider_message_id = m.provider_message_id)
                  ORDER BY m.received_at, m.id
                 """)
                 .param("orgId", orgId)
@@ -192,6 +195,27 @@ public class InboundStore {
             return null;
         }
         return text.length() > 500 ? text.substring(0, 500) : text;
+    }
+
+    /** A picture that shows what is to be done on a task, and the words put with it. */
+    public record GuidePicture(PictureRef picture, String note) {
+    }
+
+    /** The pictures put on a task to show what is to be done, in the order they were put there. */
+    public List<GuidePicture> findGuidePictures(UUID orgId, UUID taskId) {
+        return jdbc.sql("""
+                SELECT i.chat_id, g.provider_message_id, g.note
+                  FROM task_guide_picture g
+                  JOIN inbound_message i
+                    ON i.channel = g.channel AND i.provider_message_id = g.provider_message_id
+                 WHERE g.org_id = :orgId AND g.task_id = :taskId
+                   AND (g.mime_type IS NULL OR LOWER(g.mime_type) LIKE 'image/%')
+                 ORDER BY g.created_at, i.received_at, g.provider_message_id
+                """)
+                .param("orgId", orgId)
+                .param("taskId", taskId)
+                .query((rs, row) -> new GuidePicture(new PictureRef(rs.getString(1), rs.getString(2)), rs.getString(3)))
+                .list();
     }
 
     /**
