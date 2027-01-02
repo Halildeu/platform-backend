@@ -24,6 +24,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -255,7 +257,99 @@ abstract class AbstractAssistIntegrationTest {
                 .doesNotContain("özel bir not");
     }
 
+    @Test
+    void anAnswerTheRulesCannotUseIsReadBeforeTheSameQuestionIsAskedAgain() throws Exception {
+        say(director, "talep Vinç arızalı");
+        say(director, "Murat Yıldız");
+        // One step further is not being stuck: the rules asked for the date themselves.
+        assertThat(lastTo(director)).contains("için termin de yazın");
+        verify(reader, never()).read(any());
+        completesWhatWasHalfDoneWith("2 gün");
+        long sentBefore = count("outbound_message");
+
+        say(director, "termin 2 gün olsun");
+
+        assertThat(lastTo(director)).startsWith("Şunu yapmamı mı istiyorsunuz?\n*talep ata ")
+                .contains(" Murat Yıldız, 2 gün*");
+        // The same question is not sent a second time next to the proposal.
+        assertThat(count("outbound_message")).isEqualTo(sentBefore + 1);
+        assertThat(count("task")).isEqualTo(tasksBefore);
+        ArgumentCaptor<ReadingRequest> asked = ArgumentCaptor.forClass(ReadingRequest.class);
+        verify(reader, times(1)).read(asked.capture());
+        assertThat(asked.getValue().message()).isEqualTo("termin 2 gün olsun");
+        assertThat(asked.getValue().situation())
+                .containsPattern("Yarım kalan komut \\(hat devamını sordu, yazanın cevabı işlenemedi\\): "
+                        + "talep ata [0-9]+ Murat Yıldız, …");
+
+        say(director, "evet");
+
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+        assertThat(lastTo(foreman)).startsWith("Yeni iş");
+        verify(reader, times(1)).read(any());
+    }
+
+    @Test
+    void aQuestionAboutSuchAnAnswerKeepsTheCommandOpen() throws Exception {
+        say(director, "talep Vinç arızalı");
+        say(director, "Murat Yıldız");
+        reads(new Reading(Reading.Kind.ASK, null, "Hangi gün bitsin? Örneğin cuma ya da 15.01 yazabilirsiniz."));
+
+        say(director, "haftaya bir ara");
+
+        assertThat(lastTo(director)).isEqualTo("Hangi gün bitsin? Örneğin cuma ya da 15.01 yazabilirsiniz.");
+        assertThat(count("task")).isEqualTo(tasksBefore);
+
+        say(director, "cuma");
+
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+        verify(reader, times(1)).read(any());
+    }
+
+    @Test
+    void whenTheReaderHasNothingTheSameQuestionIsAskedOnceAndStaysOpen() throws Exception {
+        say(director, "talep Vinç arızalı");
+        say(director, "Murat Yıldız");
+        when(reader.read(any())).thenReturn(Optional.empty());
+        long sentBefore = count("outbound_message");
+
+        say(director, "haftaya bir ara");
+
+        assertThat(lastTo(director)).contains("için termin de yazın");
+        assertThat(count("outbound_message")).isEqualTo(sentBefore + 1);
+        assertThat(count("inbound_message WHERE status = 'HANDLED'")).isEqualTo(3);
+
+        say(director, "yarın");
+
+        assertThat(count("task")).isEqualTo(tasksBefore + 1);
+    }
+
+    @Test
+    void anUnusableAnswerFromSomebodyNotNamedIsNeverRead() throws Exception {
+        say(foreman, "talep");
+        String asked = lastTo(foreman);
+
+        say(foreman, "ab");
+
+        assertThat(lastTo(foreman)).isEqualTo(asked);
+        verify(reader, never()).read(any());
+
+        // The same words from the person named are read.
+        say(director, "talep");
+        say(director, "ab");
+        verify(reader, times(1)).read(any());
+    }
+
     // ---------- helpers ----------
+
+    private void completesWhatWasHalfDoneWith(String answer) {
+        when(reader.read(any())).thenAnswer(call -> {
+            ReadingRequest asked = call.getArgument(0);
+            Matcher halfDone = Pattern.compile("işlenemedi\\): (.+) …").matcher(asked.situation());
+            return halfDone.find()
+                    ? Optional.of(new Reading(Reading.Kind.COMMAND, halfDone.group(1) + " " + answer, null))
+                    : Optional.empty();
+        });
+    }
 
     private void reads(Reading reading) {
         when(reader.read(any())).thenReturn(Optional.of(reading));

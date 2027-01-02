@@ -12,6 +12,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -118,28 +119,49 @@ public class InboundProcessor {
         }
         Person person = sender.get();
         // Takes seconds and leaves the service, so it too stays outside the transaction.
-        Optional<Reading> reading = conversation.wantsReading(person, message).flatMap(this::read);
-        transaction.executeWithoutResult(status -> {
-            List<Outgoing> results = reading.map(read -> conversation.handleRead(person, message, read))
-                    .orElseGet(() -> conversation.handle(person, message));
-            for (int part = 0; part < results.size(); part++) {
-                Outgoing result = results.get(part);
-                String key = result.dedupeKey() != null ? result.dedupeKey() : "reply:" + message.id() + ":" + part;
-                if (result.to() == null) {
-                    // The answer goes back on the chat the message came from, quoting it.
-                    outbound.enqueue(person.orgId(), person.id(), message.chatId(), result.text(),
-                            message.providerMessageId(), key, result.taskId(), result.picture(),
-                            result.replyPrefix());
+        Optional<ReadingRequest> wanted = conversation.wantsReading(person, message);
+        if (wanted.isEmpty()) {
+            // Answered by the rules. Only when that answer would merely ask the
+            // writer the same thing again is it held back and a reader asked.
+            wanted = transaction.execute(status -> {
+                List<Outgoing> results = conversation.handle(person, message);
+                Optional<ReadingRequest> stalled = conversation.stalledOn(person, message, results);
+                if (stalled.isPresent()) {
+                    status.setRollbackOnly();
                 } else {
-                    outbound.enqueue(result.to().orgId(), result.to().id(), directChat(result.to()),
-                            result.text(), null, key, result.taskId(), result.picture(),
-                            result.replyPrefix());
+                    finish(status, person, message, results);
                 }
+                return stalled;
+            });
+            if (wanted == null || wanted.isEmpty()) {
+                return;
             }
-            if (!inbound.markHandled(message.id(), person.orgId(), person.id())) {
-                // Somebody else finished it first; undo what this attempt queued.
-                status.setRollbackOnly();
+        }
+        Optional<Reading> reading = wanted.flatMap(this::read);
+        transaction.executeWithoutResult(status -> finish(status, person, message,
+                reading.map(read -> conversation.handleRead(person, message, read))
+                        .orElseGet(() -> conversation.handle(person, message))));
+    }
+
+    private void finish(TransactionStatus status, Person person,
+            InboundMessage message, List<Outgoing> results) {
+        for (int part = 0; part < results.size(); part++) {
+            Outgoing result = results.get(part);
+            String key = result.dedupeKey() != null ? result.dedupeKey() : "reply:" + message.id() + ":" + part;
+            if (result.to() == null) {
+                // The answer goes back on the chat the message came from, quoting it.
+                outbound.enqueue(person.orgId(), person.id(), message.chatId(), result.text(),
+                        message.providerMessageId(), key, result.taskId(), result.picture(),
+                        result.replyPrefix());
+            } else {
+                outbound.enqueue(result.to().orgId(), result.to().id(), directChat(result.to()),
+                        result.text(), null, key, result.taskId(), result.picture(),
+                        result.replyPrefix());
             }
-        });
+        }
+        if (!inbound.markHandled(message.id(), person.orgId(), person.id())) {
+            // Somebody else finished it first; undo what this attempt queued.
+            status.setRollbackOnly();
+        }
     }
 }

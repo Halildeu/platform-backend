@@ -21,8 +21,12 @@ final class AssistPrompt {
             - kind "command": the message amounts to exactly one command from the command list. \
             Put the complete command line in "command", in the syntax of the list. Use only task \
             numbers, request numbers and full names that appear in the input; never invent one. \
-            Keep dates as the writer said them (yarın, cuma, 3 gün, 15.01). Use the recent \
-            conversation to fill in what was already said (which request, which person).
+            Write a date in one of the forms the line reads: bugün, yarın, a weekday (cuma), \
+            "3 gün", "2 hafta", 15.01 or 15.01.2027; never work out the calendar date yourself. \
+            Use the recent conversation to fill in what was already said (which request, which \
+            person). If the input names a half-finished command ("Yarım kalan komut"), the message \
+            is most likely the answer that completes it: return that command with the "…" \
+            replaced by the answer in a form the line reads.
             - kind "ask": one thing is missing before a command can be formed, or the writer asked \
             something the input itself answers. Put one short, polite Turkish sentence or two in \
             "text" (address the writer as "siz"), saying what you understood and the one thing \

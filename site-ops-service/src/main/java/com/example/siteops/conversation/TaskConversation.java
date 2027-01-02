@@ -206,11 +206,54 @@ public class TaskConversation implements ConversationHandler {
                 : outbound.findOpenQuestion(sender.orgId(), sender.id(), ANSWER_WITHIN);
         if (offered.isPresent() && !(offered.get().endsWith(CommandParser.YES_ONLY)
                 && !CommandParser.agrees(body) && !CommandParser.declines(body))) {
+            // An answer to something asked: the rules take it first (see stalledOn).
             return Optional.empty();
         }
+        return Optional.of(readingRequest(sender, message, body, null));
+    }
+
+    /**
+     * An answer the rules could not use: all they came up with is the same
+     * question again, or "did not understand". Before that is sent, the words
+     * are read, with the command they were meant to complete.
+     */
+    @Override
+    public Optional<ReadingRequest> stalledOn(Person sender, InboundMessage message, List<Outgoing> results) {
+        if (!readFor.contains(sender.id()) || message.hasMedia() || results.size() != 1) {
+            return Optional.empty();
+        }
+        String body = message.body() == null ? "" : message.body().strip();
+        if (body.length() < 2 || body.length() > MAX_READ || CommandParser.parse(body).verb() != Verb.NONE
+                || CommandParser.declines(body)) {
+            return Optional.empty();
+        }
+        Optional<String> offered = offeredTo(sender, message).filter(prefix -> !prefix.endsWith(CommandParser.YES_ONLY));
+        if (offered.isEmpty()) {
+            return Optional.empty();
+        }
+        Outgoing only = results.get(0);
+        boolean askedAgain = only.to() == null && offered.get().equals(only.replyPrefix());
+        if (!askedAgain && !results.equals(notUnderstood(message.body()))) {
+            return Optional.empty();
+        }
+        return Optional.of(readingRequest(sender, message, body, offered.get()));
+    }
+
+    /** What the writer's words would complete: what they quoted, or what they were just asked. */
+    private Optional<String> offeredTo(Person sender, InboundMessage message) {
+        boolean quoted = message.replyToProviderId() != null && !message.replyToProviderId().isBlank();
+        return quoted ? outbound.findReplyPrefix(sender.orgId(), sender.id(), message.replyToProviderId())
+                : outbound.findOpenQuestion(sender.orgId(), sender.id(), ANSWER_WITHIN);
+    }
+
+    private ReadingRequest readingRequest(Person sender, InboundMessage message, String body, String halfDone) {
         UUID org = sender.orgId();
         boolean admin = people.isAdmin(org, sender.id());
         String situation = summary(sender);
+        if (halfDone != null) {
+            situation += "\nYarım kalan komut (hat devamını sordu, yazanın cevabı işlenemedi): "
+                    + (halfDone.contains("{}") ? halfDone.replace("{}", "…") : halfDone + " …");
+        }
         String commands = HELP;
         if (admin) {
             List<SupportRequest> open = requests.findOpen(org);
@@ -224,8 +267,8 @@ public class TaskConversation implements ConversationHandler {
         said.sort(java.util.Comparator.comparing(InboundStore.Said::at));
         List<String> recent = said.stream().skip(Math.max(0, said.size() - READ_BACK_LINES))
                 .map(line -> (line.byPerson() ? "Kişi: " : "Hat: ") + shorten(line.body(), 300)).toList();
-        return Optional.of(new ReadingRequest(sender.fullName(), admin, taskService.today(), situation,
-                people.listActive(org).stream().map(Person::fullName).toList(), commands, recent, body));
+        return new ReadingRequest(sender.fullName(), admin, taskService.today(), situation,
+                people.listActive(org).stream().map(Person::fullName).toList(), commands, recent, body);
     }
 
     /**
@@ -238,7 +281,15 @@ public class TaskConversation implements ConversationHandler {
     public List<Outgoing> handleRead(Person sender, InboundMessage message, Reading reading) {
         if (reading.kind() == Reading.Kind.ASK) {
             String text = reading.text() == null ? "" : reading.text().replaceAll("\\p{Cntrl}+", " ").strip();
-            return text.isEmpty() ? handle(sender, message) : say(shorten(text, MAX_READ_ANSWER));
+            if (text.isEmpty()) {
+                return handle(sender, message);
+            }
+            // A question about an answer that could not be used keeps the
+            // command open: the next plain words complete it, as before.
+            Optional<String> halfDone = offeredTo(sender, message)
+                    .filter(prefix -> !prefix.endsWith(CommandParser.YES_ONLY));
+            return halfDone.map(prefix -> ask(shorten(text, MAX_READ_ANSWER), prefix))
+                    .orElseGet(() -> say(shorten(text, MAX_READ_ANSWER)));
         }
         if (reading.kind() != Reading.Kind.COMMAND || reading.command() == null) {
             return handle(sender, message);
