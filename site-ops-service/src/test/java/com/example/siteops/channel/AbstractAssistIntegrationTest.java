@@ -372,11 +372,11 @@ abstract class AbstractAssistIntegrationTest {
         assertThat(asked.getValue().situation()).contains("fotoğrafın açıklaması olarak geldi");
         assertThat(asked.getValue().message()).isEqualTo(no + " nolu işe ait foto, bunu koy ki ne yapacağını anlasın");
         assertThat(lastTo(director)).startsWith("Şunu yapmamı mı istiyorsunuz?\n*foto ekle " + no + "*");
-        assertThat(count("task_guide_picture")).isZero();
+        assertThat(count("task_guide_picture WHERE org_id = '" + ORG + "'")).isZero();
 
         say(director, "evet");
 
-        assertThat(count("task_guide_picture")).isEqualTo(1);
+        assertThat(count("task_guide_picture WHERE org_id = '" + ORG + "'")).isEqualTo(1);
         assertThat(lastTo(director)).startsWith("*#" + no + "* işine 1 açıklama fotoğrafı eklendi.");
         verify(reader, times(1)).read(any());
     }
