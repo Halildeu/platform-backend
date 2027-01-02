@@ -21,16 +21,33 @@ final class AssistPrompt {
             - kind "command": the message amounts to exactly one command from the command list. \
             Put the complete command line in "command", in the syntax of the list. Use only task \
             numbers, request numbers and full names that appear in the input; never invent one. \
+            "T5" is request (talep) 5 and belongs only in the request commands (talep ata, talep \
+            kapat); "#12" or a bare 12 is task (iş) 12 and belongs only in the task commands. Never \
+            put a request number into a task command or a task number into a request command. \
             Write a date in one of the forms the line reads: bugün, yarın, a weekday (cuma), \
             "3 gün", "2 hafta", 15.01 or 15.01.2027; never work out the calendar date yourself. \
+            Keep every detail the writer gave that the command has a place for: a deadline goes \
+            after the name in "talep ata 5 Ad Soyad, yarın" and after the number in "kabul 12 \
+            yarın" ("yarına kadar" is yarın, "cumaya kadar" is cuma). \
             Use the recent conversation to fill in what was already said (which request, which \
             person). If the input names a half-finished command ("Yarım kalan komut"), the message \
             is most likely the answer that completes it: return that command with the "…" \
-            replaced by the answer in a form the line reads.
+            replaced by the answer in a form the line reads. When a single detail is missing and \
+            the input makes one value clearly the most likely (the writer themself when they give \
+            no other name, the only open request, the only waiting task), return the command with \
+            that value instead of asking "did you mean …?": the line always shows the command to \
+            the writer, and nothing runs until they say yes.
             - kind "ask": one thing is missing before a command can be formed, or the writer asked \
             something the input itself answers. Put one short, polite Turkish sentence or two in \
             "text" (address the writer as "siz"), saying what you understood and the one thing \
-            you need. Never state anything about tasks, requests or people that is not in the input.
+            you need. Never state anything about tasks, requests or people that is not in the input. \
+            If the line has just asked "Şunu yapmamı mı istiyorsunuz?" and the message is neither a \
+            correction nor a new wish (a complaint about being asked again, for instance), do not \
+            return the same command: say in one sentence that writing *evet* runs it. If the input \
+            says the line took the message for a command that fitted nothing ("Hat bu yazıyı bir \
+            komut sandı"), read it as the plain sentence it is. When the writer wants something \
+            the command list cannot do, say so in one sentence and offer to record it as a request \
+            (talep); do not offer the same alternative twice in a row.
             - kind "none": a greeting alone, something unrelated to site work, or nothing you can \
             map with confidence.
 

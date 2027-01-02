@@ -185,9 +185,12 @@ abstract class AbstractRequestDeskIntegrationTest {
         assertThat(onlyOpen().body()).isEqualTo("Asansör yine bozuldu bakabilir misiniz");
         assertThat(lastTo(director)).startsWith("Yeni talep");
 
-        // A greeting is not worth offering.
+        // A greeting is answered in kind, and a word or two is not worth offering.
         say(quality, "merhaba");
+        assertThat(lastTo(quality)).isEqualTo("Merhaba, kolay gelsin. Neler yapabileceğinizi görmek için *menü* yazın.");
+        say(quality, "hmm");
         assertThat(lastTo(quality)).isEqualTo("Anlayamadım. Neler yapabileceğinizi görmek için *menü* yazın.");
+        assertThat(requests.countOpen(ORG)).isEqualTo(1);
     }
 
     // ---------- a number outside the directory ----------
